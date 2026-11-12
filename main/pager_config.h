@@ -34,7 +34,7 @@
 #define POCSAG_TX_ENABLE    1
 #define TX_MIN_INTERVAL_MS  10000U
 #define TX_MAX_MESSAGE_CHARS 32U
-#define TX_PATABLE_VALUE    0x03U
+#define TX_PATABLE_VALUE    0xC0U /* CC1101 high-power entry for the 433 MHz band */
 #define TX_BATCH_COUNT      3U
 
 #define OLED_IDLE_OFF_MS    60000U
