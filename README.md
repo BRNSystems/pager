@@ -70,7 +70,7 @@ The menu contains:
 
 The tuner steps in 25 kHz increments across 433.000 to 435.500 MHz. Up/Down choose either direction; Select applies the frequency, recalibrates the CC1101, and resumes reception. With BOOT only, short presses step upward and wrap at the end; a long press applies the candidate.
 
-The live screen updates while a message is decoded. Messages up to 159 characters are displayed over multiple pages. In Live, BOOT short-press advances message pages and then opens history. The OLED turns off after 60 seconds without UI activity; button presses and displayed pages wake it.
+The live screen updates while a message is decoded. Messages up to 159 characters are displayed over multiple pages. In Live, BOOT short-press advances message pages and then opens history. The OLED turns off after 5 seconds without UI activity; button presses wake it. Incoming messages are still decoded and saved while the OLED is off, but do not wake the display. Once the UI is idle and no carrier is detected, the ESP32 enters light sleep while the CC1101 remains in continuous receive. Carrier sense on GDO0 wakes the ESP32; GDO0 is restored to asynchronous data output for POCSAG decoding.
 
 Pages addressed to `MY_RIC` (default `1234567`) flash the normal LED on GPIO13 and NeoPixel on GPIO8 for approximately three seconds.
 
