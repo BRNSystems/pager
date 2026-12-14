@@ -4,7 +4,7 @@ An experimental ESP-IDF 6.0 pager tool for 1200-baud POCSAG using an ESP32-H2, C
 
 ## Hardware Pins
 
-All button inputs are active-low and use the ESP32-H2 internal pull-ups. Connect external pushbuttons between their GPIO and GND. BOOT remains available as a complete single-button fallback.
+All button inputs are active-low and use the ESP32-H2 internal pull-ups. Connect external pushbuttons between their GPIO and GND. BOOT remains available as a complete single-button fallback: the entire menu, including every RF tool (logger, scan, replay, saved-log browsing, clear), is reachable with just a tap/hold on BOOT — works equally well wired to a single magnetic reed switch instead of a pushbutton.
 
 | ESP32-H2 GPIO | Function |
 | --- | --- |
@@ -64,9 +64,14 @@ The menu contains:
 - **Frequency:** opens the receive-only tuner.
 - **My RIC:** cycles the current own address through the RIC presets in `main/pager_presets.c`; the choice is stored in NVS and drives private filtering and own-page alerts.
 - **TX test presets:** opens the transmitter screen.
+- **RF tools:** opens the RF tools screen — logger start/stop, a one-shot scan+decode, replay the last scan, browse the saved log, and clear it. Every RF feature in the BLE command set (`RFLOG`/`RFCAP`/`RFPLAY`/`RFDECODE`/`RFLOGREAD`/`RFLOGCLEAR`) is reachable here with no phone and no typing, since hex entry doesn't work with one button.
 - **Live display:** returns to the main screen.
 - **Message history:** shows the eight most recent saved messages.
 - **Return:** goes back to the previous screen.
+
+### RF tools screen
+
+Same one-button pattern as the TX screen: BOOT (or UP/DOWN) tap cycles the five actions, BOOT hold (or Select) runs the highlighted one. The actions are: **Logger: Start/Stop** (toggles the background sniffer in place, label flips to show state), **Scan + Decode** (one `RF_RAW_CAPTURE_DEFAULT_MS` capture at the current frequency, reported inline as `<PROTOCOL> <hex>` or `N PULSES, NO MATCH`), **Replay Last Scan** (resends the most recent capture, from either Scan or the logger), **View Saved Log** (opens a log browser — tap cycles entries, hold/BOOT-hold returns to the menu — using the exact same page-scroll convention as Message History), and **Clear Saved Log**. The logger and the manual actions share the CC1101/GDO0 line and cannot run at once; running a manual action while the logger is on is refused with a status message asking to stop the logger first.
 
 The tuner steps in 25 kHz increments across 433.000 to 435.500 MHz. Up/Down choose either direction; Select applies the frequency, recalibrates the CC1101, and resumes reception. With BOOT only, short presses step upward and wrap at the end; a long press applies the candidate.
 

@@ -494,7 +494,7 @@ static nvs_handle_t history_nvs;
 static bool history_nvs_ready;
 static bool light_sleep_enabled = LIGHT_SLEEP_DEFAULT_ENABLE;
 
-#define MENU_ITEM_COUNT 9U
+#define MENU_ITEM_COUNT 10U
 
 #define HISTORY_STORAGE_VERSION 1U
 #define HISTORY_NVS_NAMESPACE "pager"
@@ -753,7 +753,9 @@ enum {
     UI_HISTORY,
     UI_MENU,
     UI_TUNE,
-    UI_TX
+    UI_TX,
+    UI_RF,     /* "RF TOOLS": one-button access to the logger/scan/replay */
+    UI_RFLOG   /* browse the saved RF log, same pattern as UI_HISTORY */
 };
 
 static TickType_t page_alert_until;
@@ -764,6 +766,9 @@ static bool alert_output_initialized;
 static unsigned menu_return_screen;
 static uint32_t tune_candidate_hz;
 static unsigned menu_scroll;
+static unsigned rf_action_index;
+static unsigned rflog_cursor;
+static char rf_status_text[32] = "TAP: NEXT; HOLD: GO";
 
 typedef enum {
     BUTTON_BOOT,
@@ -918,6 +923,7 @@ static void ui_draw_menu(void)
         frequency_item,
         own_ric_item,
         "TX TEST PRESETS",
+        "RF TOOLS",
         "LIVE DISPLAY",
         "MESSAGE HISTORY",
         light_sleep_enabled ? "SLEEP: ON" : "SLEEP: OFF (USB)",
@@ -973,6 +979,47 @@ static void ui_draw_tx(void)
     oled_text(0, 55, POCSAG_TX_ENABLE ? tx_status_text : "TX OFF IN BUILD CONFIG");
 }
 
+#define RF_ACTION_COUNT 5U
+static const char *rf_action_label(unsigned index)
+{
+#if !RF_RAW_ENABLE
+    (void)index;
+    return "RF: NOT BUILT";
+#else
+    switch (index) {
+    case 0:
+#if RF_LOG_ENABLE
+        return rf_log_active ? "LOGGER: STOP" : "LOGGER: START";
+#else
+        return "LOGGER: NOT BUILT";
+#endif
+    case 1: return "SCAN + DECODE";
+    case 2: return "REPLAY LAST SCAN";
+    case 3: return "VIEW SAVED LOG";
+    case 4: return "CLEAR SAVED LOG";
+    default: return "";
+    }
+#endif /* RF_RAW_ENABLE */
+}
+
+static void ui_draw_rf(void)
+{
+    oled_text(0, 0, "RF TOOLS");
+    oled_text(0, 16, rf_action_label(rf_action_index));
+    oled_text(0, 32, rf_status_text);
+    oled_text(0, 49, "UP/DN ACTION; SEL GO");
+    oled_text(0, 57, "BOOT TAP NEXT / HOLD");
+}
+
+/* Defined later, once the RF log storage below exists; forward-declared
+ * near the other early UI prototypes so ui_render()/ui_short_press() can
+ * reach them here. */
+#if RF_RAW_ENABLE && RF_LOG_ENABLE
+static void ui_draw_rflog(void);
+static unsigned rf_log_count;
+#endif
+static void rf_tools_execute(void);
+
 static void ui_render(void)
 {
     if (!oled_is_on)
@@ -997,6 +1044,12 @@ static void ui_render(void)
         ui_draw_tune();
     else if (ui_screen == UI_TX)
         ui_draw_tx();
+    else if (ui_screen == UI_RF)
+        ui_draw_rf();
+#if RF_RAW_ENABLE && RF_LOG_ENABLE
+    else if (ui_screen == UI_RFLOG)
+        ui_draw_rflog();
+#endif
     else
         ui_draw_live();
     if (hold_cue_visible) {
@@ -1041,6 +1094,13 @@ static void ui_short_press(void)
             tune_candidate_hz = TUNE_MIN_HZ;
     } else if (ui_screen == UI_TX) {
         ui_next_tx_message();
+    } else if (ui_screen == UI_RF) {
+        rf_action_index = (rf_action_index + 1U) % RF_ACTION_COUNT;
+#if RF_RAW_ENABLE && RF_LOG_ENABLE
+    } else if (ui_screen == UI_RFLOG) {
+        if (rf_log_count)
+            rflog_cursor = (rflog_cursor + 1U) % rf_log_count;
+#endif
     } else if (ui_screen == UI_LIVE) {
         if (live_page && message_active &&
             text_page + 1U < text_page_count(message_len)) {
@@ -1078,6 +1138,11 @@ static void ui_long_press(void)
         ui_render();
         return;
     }
+    if (ui_screen == UI_RF) {
+        rf_tools_execute();
+        ui_render();
+        return;
+    }
     if (ui_screen != UI_MENU) {
         menu_return_screen = ui_screen;
         ui_screen = UI_MENU;
@@ -1109,17 +1174,22 @@ static void ui_long_press(void)
         ui_screen = UI_TX;
         break;
     case 4:
-        ui_screen = UI_LIVE;
+        rf_action_index = 0;
+        strlcpy(rf_status_text, "TAP: NEXT; HOLD: GO", sizeof(rf_status_text));
+        ui_screen = UI_RF;
         break;
     case 5:
+        ui_screen = UI_LIVE;
+        break;
+    case 6:
         ui_screen = UI_HISTORY;
         history_cursor = 0;
         text_page = 0;
         break;
-    case 6:
+    case 7:
         ui_toggle_light_sleep();
         break;
-    case 7:
+    case 8:
         ui_toggle_ble();
         break;
     default:
@@ -1145,6 +1215,13 @@ static void ui_handle_button(ui_button_id_t button, bool long_press)
                 tx_send_selected();
             else
                 ui_next_tx_message();
+            ui_note_activity();
+            ui_render();
+        } else if (ui_screen == UI_RF) {
+            if (long_press)
+                rf_tools_execute();
+            else
+                rf_action_index = (rf_action_index + 1U) % RF_ACTION_COUNT;
             ui_note_activity();
             ui_render();
         } else if (ui_screen == UI_MENU || ui_screen == UI_TUNE) {
@@ -1183,6 +1260,17 @@ static void ui_handle_button(ui_button_id_t button, bool long_press)
                                   % ric_preset_count;
         else
             tx_ric_preset_index = (tx_ric_preset_index + 1U) % ric_preset_count;
+    } else if (ui_screen == UI_RF) {
+        rf_action_index = button == BUTTON_UP
+            ? (rf_action_index + RF_ACTION_COUNT - 1U) % RF_ACTION_COUNT
+            : (rf_action_index + 1U) % RF_ACTION_COUNT;
+#if RF_RAW_ENABLE && RF_LOG_ENABLE
+    } else if (ui_screen == UI_RFLOG) {
+        if (rf_log_count)
+            rflog_cursor = button == BUTTON_UP
+                ? (rflog_cursor + rf_log_count - 1U) % rf_log_count
+                : (rflog_cursor + 1U) % rf_log_count;
+#endif
     } else if (history_count) {
         if (ui_screen == UI_LIVE) {
             ui_screen = UI_HISTORY;
@@ -2145,8 +2233,133 @@ static void rf_log_poll(void)
     rf_log_last_seen = now;
     rf_log_add(m.name, m.code, m.pulse_us, radio_frequency_hz);
 }
+
+/* Shared by the RFLOG BLE command and the "RF TOOLS" menu action. */
+static void rf_log_set_active(bool on)
+{
+    if (on && !rf_log_active) {
+        rf_raw_begin();
+        rf_log_active = true;
+        rf_log_last_protocol[0] = '\0';
+    } else if (!on && rf_log_active) {
+        rf_log_active = false;
+        rf_raw_end();
+    }
+}
+
+static void ui_draw_rflog(void)
+{
+    char line[48];
+    oled_text(0, 0, "SAVED RF LOG");
+    if (!rf_log_count) {
+        oled_text(0, 20, "EMPTY");
+        oled_text(0, 49, "TAP/HOLD: BACK");
+        return;
+    }
+    rf_log_entry_t *e = rf_log_at_age(rflog_cursor);
+    snprintf(line, sizeof(line), "%u/%u  %.11s", rflog_cursor + 1U, rf_log_count,
+             e ? e->protocol : "");
+    oled_text(0, 12, line);
+    if (e) {
+        snprintf(line, sizeof(line), "CODE %06lX", (unsigned long)e->code);
+        oled_text(0, 24, line);
+        snprintf(line, sizeof(line), "T=%luUS COUNT=%lu",
+                 (unsigned long)e->pulse_us, (unsigned long)e->count);
+        oled_text(0, 34, line);
+        snprintf(line, sizeof(line), "%lu.%03luMHZ",
+                 (unsigned long)(e->freq_hz / 1000000UL),
+                 (unsigned long)((e->freq_hz / 1000UL) % 1000UL));
+        oled_text(0, 44, line);
+    }
+    oled_text(0, 57, "TAP NEXT / HOLD BACK");
+}
 #endif /* RF_LOG_ENABLE */
 #endif /* RF_RAW_ENABLE */
+
+/* Runs the action currently highlighted on the "RF TOOLS" menu screen (BOOT
+ * hold). Mirrors the RFCAP/RFPLAY/RFLOG BLE commands but reports through
+ * rf_status_text on the OLED instead of over BLE, so the whole feature set
+ * is reachable with one button and no phone. */
+static void rf_tools_execute(void)
+{
+#if !RF_RAW_ENABLE
+    strlcpy(rf_status_text, "RF: NOT BUILT", sizeof(rf_status_text));
+#else
+#if RF_LOG_ENABLE
+    if (rf_action_index != 0 && rf_log_active) {
+        strlcpy(rf_status_text, "STOP LOGGER FIRST", sizeof(rf_status_text));
+        return;
+    }
+#endif
+    switch (rf_action_index) {
+    case 0:
+#if RF_LOG_ENABLE
+        rf_log_set_active(!rf_log_active);
+        strlcpy(rf_status_text, rf_log_active ? "LOGGING..." : "LOGGER STOPPED",
+                sizeof(rf_status_text));
+#else
+        strlcpy(rf_status_text, "LOGGER NOT BUILT", sizeof(rf_status_text));
+#endif
+        break;
+    case 1: {
+        strlcpy(rf_status_text, "SCANNING...", sizeof(rf_status_text));
+        ui_render();
+        rf_raw_begin();
+        esp_err_t err = pager_ook_capture(cc_dev, PIN_CC1101_GDO0, 0,
+                                          RF_RAW_CAPTURE_DEFAULT_MS, rf_raw_widths,
+                                          RF_RAW_MAX_SAMPLES, &rf_raw_count);
+        rf_raw_end();
+        if (err != ESP_OK || !rf_raw_count) {
+            strlcpy(rf_status_text, "NO SIGNAL", sizeof(rf_status_text));
+            break;
+        }
+        rf_raw_freq_hz = radio_frequency_hz;
+#if RF_PRINCETON_ENABLE
+        pager_rfcode_match_t m;
+        if (pager_rfcode_decode(rf_raw_widths, rf_raw_count, &m)) {
+            snprintf(rf_status_text, sizeof(rf_status_text), "%.11s %06lX",
+                     m.name, (unsigned long)m.code);
+            break;
+        }
+#endif
+        snprintf(rf_status_text, sizeof(rf_status_text), "%u PULSES, NO MATCH",
+                 (unsigned)rf_raw_count);
+        break;
+    }
+    case 2:
+        if (!rf_raw_count) {
+            strlcpy(rf_status_text, "NOTHING TO REPLAY", sizeof(rf_status_text));
+            break;
+        }
+        rf_raw_begin();
+        esp_err_t terr = pager_ook_transmit(cc_dev, PIN_CC1101_GDO0,
+                                            rf_raw_freq_hz, rf_raw_widths,
+                                            rf_raw_count);
+        rf_raw_end();
+        strlcpy(rf_status_text, terr == ESP_OK ? "SENT" : "SEND FAILED",
+                sizeof(rf_status_text));
+        break;
+    case 3:
+#if RF_LOG_ENABLE
+        rflog_cursor = 0;
+        ui_screen = UI_RFLOG;
+#else
+        strlcpy(rf_status_text, "LOGGER NOT BUILT", sizeof(rf_status_text));
+#endif
+        break;
+    case 4:
+#if RF_LOG_ENABLE
+        rf_log_count = 0;
+        rf_log_head = 0;
+        rf_log_save();
+        strlcpy(rf_status_text, "LOG CLEARED", sizeof(rf_status_text));
+#else
+        strlcpy(rf_status_text, "LOGGER NOT BUILT", sizeof(rf_status_text));
+#endif
+        break;
+    }
+#endif /* RF_RAW_ENABLE */
+}
 
 /* ---------------------------- BLE commands ---------------------------- */
 
@@ -2486,17 +2699,10 @@ static void ble_handle_command(char *line)
 #if RF_LOG_ENABLE && BLE_ALLOW_RF_LOG
     } else if (!strcmp(line, "RFLOG")) {
         if (args && !strcasecmp(args, "ON")) {
-            if (!rf_log_active) {
-                rf_raw_begin();
-                rf_log_active = true;
-                rf_log_last_protocol[0] = '\0';
-            }
+            rf_log_set_active(true);
             pager_ble_send("OK LOGGER ON\n");
         } else if (args && !strcasecmp(args, "OFF")) {
-            if (rf_log_active) {
-                rf_log_active = false;
-                rf_raw_end();
-            }
+            rf_log_set_active(false);
             pager_ble_send("OK LOGGER OFF\n");
         } else {
             pager_ble_printf("LOGGER %s, %u STORED\n", rf_log_active ? "ON" : "OFF",
