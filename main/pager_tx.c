@@ -4,6 +4,7 @@
 #include <string.h>
 
 #include "esp_rom_sys.h"
+#include "esp_timer.h"
 #include "freertos/FreeRTOS.h"
 #include "freertos/task.h"
 #include "pager_config.h"
@@ -65,10 +66,31 @@ static uint32_t pocsag_encode_word(bool is_message, uint32_t payload)
     return (upper << 1) | parity;
 }
 
+/*
+ * Bit timing against an absolute clock: edge n is due at start + n * 1e6 / 1200 us.
+ * A relative delay per bit (esp_rom_delay_us(833)) is 400 ppm fast and every
+ * interrupt that lands inside a bit stretches all following bits, which drifts
+ * by bits over a long page. Receivers without good clock recovery (BK4819 FSK,
+ * the open-loop sampler in main.c) lose sync on that.
+ */
+#define TX_BAUD TX_BAUD_RATE
+
+static int64_t tx_start_us;
+static uint32_t tx_bit_index;
+
+static void tx_clock_start(void)
+{
+    tx_start_us = esp_timer_get_time();
+    tx_bit_index = 0;
+}
+
 static void tx_bit(gpio_num_t pin, unsigned bit)
 {
     gpio_set_level(pin, bit ? 1 : 0);
-    esp_rom_delay_us(833);
+    tx_bit_index++;
+    const int64_t due = tx_start_us + ((int64_t)tx_bit_index * 1000000) / TX_BAUD;
+    while (esp_timer_get_time() < due) {
+    }
 }
 
 static void tx_word(gpio_num_t pin, uint32_t word)
@@ -146,7 +168,8 @@ esp_err_t pager_tx_send(spi_device_handle_t radio, gpio_num_t data_gpio,
     vTaskDelay(pdMS_TO_TICKS(5));
     ESP_ERROR_CHECK(tx_strobe(radio, 0x35));       /* STX */
 
-    for (unsigned bit = 0; bit < 576U; bit++)
+    tx_clock_start();
+    for (unsigned bit = 0; bit < TX_PREAMBLE_BITS; bit++)
         tx_bit(data_gpio, (bit & 1U) ? 0U : 1U);
     for (unsigned batch = 0; batch < TX_BATCH_COUNT; batch++) {
         tx_word(data_gpio, POCSAG_SYNC_WORD);

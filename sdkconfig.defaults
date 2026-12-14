@@ -1,0 +1,17 @@
+# ESP32-H2 pager: options the firmware needs. Applied on a fresh sdkconfig;
+# an existing sdkconfig must be edited (idf.py menuconfig) or deleted to pick these up.
+CONFIG_IDF_TARGET="esp32h2"
+CONFIG_ESPTOOLPY_FLASHSIZE_4MB=y
+
+# BLE phone control (main/pager_ble.c) - NimBLE peripheral, no WiFi on the H2.
+CONFIG_BT_ENABLED=y
+CONFIG_BT_NIMBLE_ENABLED=y
+CONFIG_BT_NIMBLE_ROLE_CENTRAL=n
+CONFIG_BT_NIMBLE_ROLE_OBSERVER=n
+CONFIG_BT_NIMBLE_MAX_CONNECTIONS=1
+CONFIG_BT_NIMBLE_NVS_PERSIST=y
+CONFIG_BT_NIMBLE_SECURITY_ENABLE=y
+CONFIG_BT_NIMBLE_SM_LEGACY=y
+CONFIG_BT_NIMBLE_SM_SC=y
+CONFIG_BT_NIMBLE_ATT_PREFERRED_MTU=185
+CONFIG_BT_LE_SLEEP_ENABLE=y

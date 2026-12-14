@@ -1,3 +1,3 @@
-idf_component_register(SRCS "main.c" "pager_presets.c" "pager_tx.c" "pocsag_bch.c"
+idf_component_register(SRCS "main.c" "pager_presets.c" "pager_ble.c" "pager_ook.c" "pager_tx.c" "pocsag_bch.c"
                     INCLUDE_DIRS "."
-                    REQUIRES esp_driver_gpio esp_driver_spi esp_driver_gptimer esp_hw_support esp_adc esp_rom nvs_flash led_strip)
+                    REQUIRES bt esp_driver_gpio esp_driver_spi esp_driver_gptimer esp_timer esp_hw_support esp_adc esp_rom nvs_flash led_strip)

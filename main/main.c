@@ -22,6 +22,7 @@
 #include <stdbool.h>
 #include <string.h>
 #include <stdlib.h>
+#include <strings.h>
 
 #include "freertos/FreeRTOS.h"
 #include "freertos/task.h"
@@ -39,12 +40,21 @@
 #include "esp_adc/adc_cali_scheme.h"
 #include "nvs.h"
 #include "nvs_flash.h"
+#include "pager_ble.h"
 #include "pager_config.h"
+#include "pager_ook.h"
 #include "pager_presets.h"
 #include "pager_tx.h"
 #include "pocsag_bch.h"
 
 static const char *TAG = "pager";
+
+#define OWN_RIC_VALUE_NVS_KEY "own_ric32"
+#define FREQ_NVS_KEY "freq_hz"
+#define FILTER_NVS_KEY "monitor"
+#define BLE_NVS_KEY "ble_en"
+static void setting_save_u32(const char *key, uint32_t value);
+static void setting_save_u8(const char *key, uint8_t value);
 
 /* ---------------------------- SPI devices ---------------------------- */
 
@@ -76,6 +86,18 @@ static adc_oneshot_unit_handle_t battery_adc_unit;
 static adc_cali_handle_t battery_adc_calibration;
 static adc_channel_t battery_adc_channel;
 static bool battery_adc_ready;
+#endif
+
+#if BATTERY_MONITOR_ENABLE
+static unsigned battery_percent_now(void)
+{
+    if (battery_voltage_mv <= BATTERY_EMPTY_MV)
+        return 0U;
+    if (battery_voltage_mv >= BATTERY_FULL_MV)
+        return 100U;
+    return (unsigned)(((battery_voltage_mv - BATTERY_EMPTY_MV) * 100U) /
+                      (BATTERY_FULL_MV - BATTERY_EMPTY_MV));
+}
 #endif
 
 static esp_err_t spi_tx(spi_device_handle_t dev,
@@ -183,12 +205,12 @@ static void cc1101_init(void)
         {0x08, 0x32},                 /* PKTCTRL0: async serial */
         {0x0B, 0x06},                 /* FSCTRL1 */
         {0x0C, 0x00},                 /* FSCTRL0 */
-        {0x10, 0xB5},                 /* MDMCFG4: 1200 baud, wide channel BW */
-        {0x11, 0x83},                 /* MDMCFG3 */
+        {0x10, CC1101_MDMCFG4},        /* MDMCFG4: 1200 baud, wide channel BW */
+        {0x11, CC1101_MDMCFG3},        /* MDMCFG3 */
         {0x12, 0x00},                 /* MDMCFG2: 2-FSK */
         {0x13, 0x22},                 /* MDMCFG1 */
         {0x14, 0xF8},                 /* MDMCFG0 */
-        {0x15, 0x14},                 /* DEVIATN */
+        {0x15, CC1101_DEVIATN},        /* DEVIATN */
         {0x18, 0x18},                 /* MCSM0 */
         {0x19, 0x16},                 /* FOCCFG */
         {0x1A, 0x6C},                 /* BSCFG */
@@ -223,6 +245,7 @@ static void cc1101_retune(uint32_t frequency_hz)
     cc_strobe(0x33);                 /* SCAL */
     vTaskDelay(pdMS_TO_TICKS(5));
     cc_strobe(0x34);                 /* SRX */
+    setting_save_u32(FREQ_NVS_KEY, radio_frequency_hz);
     ESP_LOGI(TAG, "Receiver tuned to %lu Hz",
              (unsigned long)radio_frequency_hz);
 }
@@ -456,18 +479,24 @@ static pager_message_t history[HISTORY_COUNT];
 static unsigned history_count = 0;
 static unsigned history_head = 0;
 static unsigned history_cursor;
-static bool monitor_mode = true;
+static bool monitor_mode = MONITOR_MODE_DEFAULT;
+static bool ble_enabled = BLE_DEFAULT_ENABLE;
+static uint32_t ble_shown_passkey;
 static unsigned ui_screen;
 static unsigned menu_cursor;
 static bool live_page;
 static unsigned text_page;
 static nvs_handle_t history_nvs;
 static bool history_nvs_ready;
+static bool light_sleep_enabled = LIGHT_SLEEP_DEFAULT_ENABLE;
+
+#define MENU_ITEM_COUNT 9U
 
 #define HISTORY_STORAGE_VERSION 1U
 #define HISTORY_NVS_NAMESPACE "pager"
 #define HISTORY_NVS_KEY "history"
 #define OWN_RIC_NVS_KEY "own_ric"
+#define SLEEP_NVS_KEY "sleep_en"
 
 typedef struct {
     uint32_t version;
@@ -480,13 +509,67 @@ static void ui_render(void);
 static void ui_note_activity(void);
 static void tx_send_selected(void);
 
+static void setting_save_u32(const char *key, uint32_t value)
+{
+    if (!history_nvs_ready)
+        return;
+    esp_err_t err = nvs_set_u32(history_nvs, key, value);
+    if (err == ESP_OK)
+        err = nvs_commit(history_nvs);
+    if (err != ESP_OK)
+        ESP_LOGE(TAG, "Could not save %s: %s", key, esp_err_to_name(err));
+}
+
+static void setting_save_u8(const char *key, uint8_t value)
+{
+    if (!history_nvs_ready)
+        return;
+    esp_err_t err = nvs_set_u8(history_nvs, key, value);
+    if (err == ESP_OK)
+        err = nvs_commit(history_nvs);
+    if (err != ESP_OK)
+        ESP_LOGE(TAG, "Could not save %s: %s", key, esp_err_to_name(err));
+}
+
+static void ui_set_my_ric(uint32_t ric)
+{
+    my_ric = ric;
+    my_ric_preset_index = 0;
+    for (unsigned i = 0; i < ric_preset_count; i++) {
+        if (ric_presets[i].ric == ric) {
+            my_ric_preset_index = i;
+            break;
+        }
+    }
+    setting_save_u32(OWN_RIC_VALUE_NVS_KEY, ric);
+}
+
 static void ui_select_next_my_ric(void)
 {
     my_ric_preset_index = (my_ric_preset_index + 1U) % ric_preset_count;
-    my_ric = ric_presets[my_ric_preset_index].ric;
+    ui_set_my_ric(ric_presets[my_ric_preset_index].ric);
+}
+
+static void ui_toggle_ble(void)
+{
+    if (!pager_ble_supported())
+        return;
+    if (pager_ble_active()) {
+        pager_ble_stop();
+        ble_enabled = false;
+    } else {
+        ble_enabled = pager_ble_start() == ESP_OK;
+    }
+    setting_save_u8(BLE_NVS_KEY, ble_enabled ? 1U : 0U);
+}
+
+static void ui_toggle_light_sleep(void)
+{
+    light_sleep_enabled = !light_sleep_enabled;
+    ESP_LOGI(TAG, "Light sleep %s", light_sleep_enabled ? "enabled" : "disabled");
     if (history_nvs_ready) {
-        ESP_ERROR_CHECK(nvs_set_u8(history_nvs, OWN_RIC_NVS_KEY,
-                                   (uint8_t)my_ric_preset_index));
+        ESP_ERROR_CHECK(nvs_set_u8(history_nvs, SLEEP_NVS_KEY,
+                                   light_sleep_enabled ? 1U : 0U));
         ESP_ERROR_CHECK(nvs_commit(history_nvs));
     }
 }
@@ -532,6 +615,32 @@ static void history_storage_init(void)
         my_ric = ric_presets[my_ric_preset_index].ric;
     }
 
+    uint32_t saved_ric;
+    if (nvs_get_u32(history_nvs, OWN_RIC_VALUE_NVS_KEY, &saved_ric) == ESP_OK &&
+        saved_ric <= 0x1FFFFFU) {
+        my_ric = saved_ric;
+        my_ric_preset_index = 0;
+        for (unsigned i = 0; i < ric_preset_count; i++) {
+            if (ric_presets[i].ric == saved_ric)
+                my_ric_preset_index = i;
+        }
+    }
+
+    uint32_t saved_freq;
+    if (nvs_get_u32(history_nvs, FREQ_NVS_KEY, &saved_freq) == ESP_OK &&
+        saved_freq >= TUNE_MIN_HZ && saved_freq <= TUNE_MAX_HZ)
+        radio_frequency_hz = saved_freq;
+
+    uint8_t saved_flag;
+    if (nvs_get_u8(history_nvs, FILTER_NVS_KEY, &saved_flag) == ESP_OK)
+        monitor_mode = saved_flag != 0U;
+    if (nvs_get_u8(history_nvs, BLE_NVS_KEY, &saved_flag) == ESP_OK)
+        ble_enabled = saved_flag != 0U;
+
+    uint8_t saved_sleep;
+    if (nvs_get_u8(history_nvs, SLEEP_NVS_KEY, &saved_sleep) == ESP_OK)
+        light_sleep_enabled = saved_sleep != 0U;
+
     history_storage_t storage;
     size_t size = sizeof(storage);
     err = nvs_get_blob(history_nvs, HISTORY_NVS_KEY, &storage, &size);
@@ -572,6 +681,10 @@ static void history_add(uint32_t ric, unsigned baud, unsigned function,
 
     history_cursor = 0;
     history_storage_save();
+#if BLE_NOTIFY_RX
+    if (BLE_NOTIFY_ALL_RICS || ric == my_ric)
+        pager_ble_printf("RX %lu F%u %s\n", (unsigned long)ric, function, text);
+#endif
     ESP_LOGI(TAG, "PAGER RIC=%lu function=%u baud=%u: %s",
              (unsigned long)ric, function, baud, text);
     if (oled_is_on) {
@@ -600,6 +713,8 @@ static uint32_t edge_samples;
 static unsigned hit512, hit1200, hit2400;
 static uint8_t last_sample;
 static uint32_t observed_edges;
+static unsigned best_baud_run;     /* longest run of in-window edges this status period */
+static uint32_t edges_in_window;   /* edges whose spacing fit any baud window */
 static uint32_t edge_period_sum;
 static uint32_t edge_period_min = UINT32_MAX;
 static uint32_t edge_period_max;
@@ -713,9 +828,7 @@ static void ui_draw_live(void)
     oled_text(0, 0, monitor_mode ? "POCSAG MONITOR" : "MY PAGER");
 #if BATTERY_MONITOR_ENABLE
     if (battery_voltage_valid) {
-        unsigned battery_percent = battery_voltage_mv <= 3300U ? 0U :
-            battery_voltage_mv >= 4200U ? 100U :
-            (unsigned)(((battery_voltage_mv - 3300U) * 100U) / 900U);
+        unsigned battery_percent = battery_percent_now();
         snprintf(line, sizeof(line), "RIC %lu BAT %u%%",
                  (unsigned long)my_ric, battery_percent);
     } else {
@@ -725,6 +838,8 @@ static void ui_draw_live(void)
     snprintf(line, sizeof(line), "RIC %lu", (unsigned long)my_ric);
 #endif
     oled_text(0, 9, line);
+    if (pager_ble_active())
+        oled_text(110, 0, pager_ble_authorized() ? "BT*" : "BT");
 
     if (live_page && message_active) {
         unsigned pages = text_page_count(message_len);
@@ -790,6 +905,10 @@ static void ui_draw_menu(void)
     char own_ric_item[24];
     snprintf(own_ric_item, sizeof(own_ric_item), "MY RIC %lu",
              (unsigned long)my_ric);
+    const char *ble_item = !pager_ble_supported() ? "BLE: NOT BUILT" :
+        !pager_ble_active() ? "BLE: OFF" :
+        pager_ble_authorized() ? "BLE: PHONE LINKED" :
+        pager_ble_connected() ? "BLE: PAIRING" : "BLE: ON (ADV)";
     const char *items[] = {
         monitor_mode ? "FILTER: ALL RIC" : "FILTER: MY RIC",
         frequency_item,
@@ -797,12 +916,14 @@ static void ui_draw_menu(void)
         "TX TEST PRESETS",
         "LIVE DISPLAY",
         "MESSAGE HISTORY",
+        light_sleep_enabled ? "SLEEP: ON" : "SLEEP: OFF (USB)",
+        ble_item,
         "RETURN"
     };
     oled_text(0, 0, "PAGER MENU");
     for (unsigned row = 0; row < 5U; row++) {
         unsigned item = menu_scroll + row;
-        if (item >= 7U)
+        if (item >= MENU_ITEM_COUNT)
             break;
         int y = 8 + (int)row * 8;
         if (item == menu_cursor) {
@@ -853,6 +974,17 @@ static void ui_render(void)
     if (!oled_is_on)
         return;
     oled_clear();
+    uint32_t pin = pager_ble_passkey();
+    if (pin) {
+        char pin_line[24];
+        snprintf(pin_line, sizeof(pin_line), "PIN %06lu", (unsigned long)pin);
+        oled_text(0, 0, "BLE PAIRING REQUEST");
+        oled_text(0, 20, "ENTER THIS PIN ON");
+        oled_text(0, 29, "YOUR PHONE:");
+        oled_text(0, 44, pin_line);
+        oled_flush();
+        return;
+    }
     if (ui_screen == UI_MENU)
         ui_draw_menu();
     else if (ui_screen == UI_HISTORY)
@@ -881,8 +1013,8 @@ static void oled_draw_history(void)
 static void ui_move_menu(int direction)
 {
     menu_cursor = direction < 0
-        ? (menu_cursor + 6U) % 7U
-        : (menu_cursor + 1U) % 7U;
+        ? (menu_cursor + MENU_ITEM_COUNT - 1U) % MENU_ITEM_COUNT
+        : (menu_cursor + 1U) % MENU_ITEM_COUNT;
     if (menu_cursor < menu_scroll)
         menu_scroll = menu_cursor;
     else if (menu_cursor >= menu_scroll + 5U)
@@ -958,6 +1090,7 @@ static void ui_long_press(void)
         history_cursor = 0;
         text_page = 0;
         history_storage_save();
+        setting_save_u8(FILTER_NVS_KEY, monitor_mode ? 1U : 0U);
         break;
     case 1:
         tune_candidate_hz = radio_frequency_hz;
@@ -978,6 +1111,12 @@ static void ui_long_press(void)
         ui_screen = UI_HISTORY;
         history_cursor = 0;
         text_page = 0;
+        break;
+    case 6:
+        ui_toggle_light_sleep();
+        break;
+    case 7:
+        ui_toggle_ble();
         break;
     default:
         ui_screen = menu_return_screen;
@@ -1066,7 +1205,7 @@ static void ui_poll_button(void)
             button->debounce_at = now;
             continue;
         }
-        if (now - button->debounce_at < pdMS_TO_TICKS(30))
+        if (now - button->debounce_at < pdMS_TO_TICKS(BUTTON_DEBOUNCE_MS))
             continue;
 
         if (level == 0 && !button->down) {
@@ -1078,12 +1217,12 @@ static void ui_poll_button(void)
                 hold_cue_visible = false;
                 ui_render();
             }
-            bool long_press = now - button->pressed_at >= pdMS_TO_TICKS(700);
+            bool long_press = now - button->pressed_at >= pdMS_TO_TICKS(BUTTON_LONG_PRESS_MS);
             ui_handle_button((ui_button_id_t)i, long_press);
         } else if (level == 0 && button->down &&
                    (i == BUTTON_BOOT || i == BUTTON_SELECT) &&
                    !hold_cue_visible &&
-                   now - button->pressed_at >= pdMS_TO_TICKS(700)) {
+                   now - button->pressed_at >= pdMS_TO_TICKS(BUTTON_LONG_PRESS_MS)) {
             hold_cue_visible = true;
             hold_cue_button = (uint8_t)i;
             ui_note_activity();
@@ -1094,7 +1233,7 @@ static void ui_poll_button(void)
 
 static void ui_idle_power_down(void)
 {
-    if (oled_is_on &&
+    if (oled_is_on && !pager_ble_passkey() &&
         xTaskGetTickCount() - ui_last_activity >= pdMS_TO_TICKS(OLED_IDLE_OFF_MS))
         oled_power_off();
 }
@@ -1421,6 +1560,8 @@ static void decode_codeword(uint32_t raw, unsigned slot)
     }
 }
 
+#define SYNC_MAX_BIT_ERRORS 2U
+
 static void process_bit(uint8_t bit)
 {
     if (invert_bits)
@@ -1432,14 +1573,18 @@ static void process_bit(uint8_t bit)
             sync_bits++;
 
         if (sync_bits == 32) {
-            if (sync_shift == POCSAG_SYNC) {
+            /* Accept up to SYNC_MAX_BIT_ERRORS wrong bits, like multimon-ng: one bad
+             * bit in an exact match drops the whole batch. invert_bits is already
+             * applied, so an inverted match flips the current polarity. */
+            const unsigned errors = (unsigned)__builtin_popcount(sync_shift ^ POCSAG_SYNC);
+            if (errors <= SYNC_MAX_BIT_ERRORS) {
                 batch_locked = true;
                 batch_word_index = 0;
                 codeword_bits = 0;
                 codeword_shift = 0;
-                ESP_LOGI(TAG, "POCSAG sync");
-            } else if (sync_shift == ~POCSAG_SYNC) {
-                invert_bits = true;
+                ESP_LOGI(TAG, "POCSAG sync (%u bit errors)", errors);
+            } else if (32U - errors <= SYNC_MAX_BIT_ERRORS) {
+                invert_bits = !invert_bits;
                 batch_locked = true;
                 batch_word_index = 0;
                 codeword_bits = 0;
@@ -1513,6 +1658,12 @@ static void process_sample(uint8_t sample)
                 hit512 = hit1200 = hit2400 = 0;
             }
 
+            if (hit512 || hit1200 || hit2400)
+                edges_in_window++;
+            unsigned run = hit512 + hit1200 + hit2400; /* only one is non-zero */
+            if (run > best_baud_run)
+                best_baud_run = run;
+
             edge_samples = 0;
             last_sample = sample;
 
@@ -1521,6 +1672,15 @@ static void process_sample(uint8_t sample)
             else if (hit2400 >= 12) set_detected_baud(RATE_2400);
         }
         return;
+    }
+
+    /* Clock recovery: at an edge the next sample point should be half a bit away.
+     * Pull the phase a quarter of the way there, so transmitter rate offset and
+     * jitter do not walk the sample point off the bit over a long page. */
+    if (sample != last_sample) {
+        last_sample = sample;
+        int32_t error = (int32_t)(bit_period_q16 / 2U) - (int32_t)phase_q16;
+        phase_q16 = (uint32_t)((int32_t)phase_q16 + error / 4);
     }
 
     phase_q16 += 65536U;
@@ -1586,6 +1746,7 @@ static void start_sampler(void)
 static bool ui_allows_light_sleep(TickType_t now)
 {
     if (oled_is_on || rx_flash_toggles || hold_cue_visible ||
+        pager_ble_connected() ||
         message_active || batch_locked ||
         (int32_t)(now - page_alert_until) < 0 ||
         now - ui_last_activity < pdMS_TO_TICKS(OLED_IDLE_OFF_MS))
@@ -1644,7 +1805,7 @@ static void receiver_light_sleep_check(void)
 {
     static TickType_t last_check;
     TickType_t now = xTaskGetTickCount();
-    if (now - last_check < pdMS_TO_TICKS(100) ||
+    if (!light_sleep_enabled || now - last_check < pdMS_TO_TICKS(100) ||
         !ui_allows_light_sleep(now))
         return;
     if (current_baud != RATE_UNKNOWN) {
@@ -1669,6 +1830,8 @@ static void receiver_light_sleep_check(void)
         return;
     }
 
+    if (pager_ble_active())
+        ESP_ERROR_CHECK(esp_sleep_enable_bt_wakeup()); /* keep advertising / accept connects */
     ESP_ERROR_CHECK(esp_light_sleep_start());
 
     cc_write(0x02, 0x0D); /* Restore data output before sampling */
@@ -1685,48 +1848,25 @@ static void configure_light_sleep_wakeup(void)
     ESP_ERROR_CHECK(esp_sleep_enable_gpio_wakeup());
 }
 
-/* Send is explicit from the TX screen; pause sampling so our own RF cannot enter RX decode. */
-static void tx_send_selected(void)
+/* Pause sampling so our own RF cannot enter RX decode; shared by the menu and BLE. */
+static esp_err_t tx_send_page(uint32_t ric, const char *text)
 {
 #if !POCSAG_TX_ENABLE
+    (void)ric; (void)text;
     tx_status_text = "ENABLE TX IN CONFIG";
     ESP_LOGW(TAG, "TX is disabled; set POCSAG_TX_ENABLE in pager_config.h");
+    return ESP_ERR_NOT_SUPPORTED;
 #else
     TickType_t now = xTaskGetTickCount();
     if (tx_has_sent && now - tx_last_sent < pdMS_TO_TICKS(TX_MIN_INTERVAL_MS)) {
-        tx_status_text = "WAIT 10 SECONDS";
-        return;
+        tx_status_text = "WAIT FOR TX INTERVAL";
+        return ESP_ERR_INVALID_STATE;
     }
 
-    char system_message[TX_MAX_MESSAGE_CHARS + 1U];
-    const tx_message_preset_t *preset = &tx_message_presets[tx_message_index];
-    const char *selected_text = preset->text;
-    if (preset->system_status) {
-#if BATTERY_MONITOR_ENABLE
-        if (battery_voltage_valid) {
-            unsigned battery_percent = battery_voltage_mv <= 3300U ? 0U :
-                battery_voltage_mv >= 4200U ? 100U :
-                (unsigned)(((battery_voltage_mv - 3300U) * 100U) / 900U);
-            snprintf(system_message, sizeof(system_message),
-                     "SYS %luM %uB H%u BAT%u",
-                     (unsigned long)(radio_frequency_hz / 1000000UL),
-                     (unsigned)current_baud, history_count, battery_percent);
-        } else
-#endif
-        {
-            snprintf(system_message, sizeof(system_message), "SYS %luM %uB H%u",
-                     (unsigned long)(radio_frequency_hz / 1000000UL),
-                     (unsigned)current_baud, history_count);
-        }
-        selected_text = system_message;
-    }
-
-    const ric_preset_t *target = &ric_presets[tx_ric_preset_index];
     tx_status_text = "TRANSMITTING";
     ui_render();
     ESP_ERROR_CHECK(gptimer_stop(sample_timer));
-    esp_err_t err = pager_tx_send(cc_dev, PIN_CC1101_GDO0,
-                                  target->ric, selected_text);
+    esp_err_t err = pager_tx_send(cc_dev, PIN_CC1101_GDO0, ric, text);
     sample_wr = 0;
     sample_rd = 0;
     sync_shift = 0;
@@ -1740,12 +1880,359 @@ static void tx_send_selected(void)
         tx_has_sent = true;
         tx_last_sent = xTaskGetTickCount();
         tx_status_text = "PAGE SENT";
-        ESP_LOGI(TAG, "Sent test preset to RIC %lu", (unsigned long)target->ric);
+        ESP_LOGI(TAG, "Sent page to RIC %lu", (unsigned long)ric);
     } else {
         tx_status_text = "TX ERROR";
         ESP_LOGE(TAG, "TX failed: %s", esp_err_to_name(err));
     }
+    return err;
 #endif
+}
+
+static void tx_send_selected(void)
+{
+    char system_message[TX_MAX_MESSAGE_CHARS + 1U];
+    const tx_message_preset_t *preset = &tx_message_presets[tx_message_index];
+    const char *selected_text = preset->text;
+    if (preset->system_status) {
+#if BATTERY_MONITOR_ENABLE
+        if (battery_voltage_valid) {
+            snprintf(system_message, sizeof(system_message),
+                     "SYS %luM %uB H%u BAT%u",
+                     (unsigned long)(radio_frequency_hz / 1000000UL),
+                     (unsigned)current_baud, history_count, battery_percent_now());
+        } else
+#endif
+        {
+            snprintf(system_message, sizeof(system_message), "SYS %luM %uB H%u",
+                     (unsigned long)(radio_frequency_hz / 1000000UL),
+                     (unsigned)current_baud, history_count);
+        }
+        selected_text = system_message;
+    }
+    tx_send_page(ric_presets[tx_ric_preset_index].ric, selected_text);
+}
+
+/* ------------------------- RF raw capture/replay ----------------------- */
+
+static bool parse_u32(const char *text, uint32_t max, uint32_t *out);
+
+#if RF_RAW_ENABLE
+static uint16_t rf_raw_widths[RF_RAW_MAX_SAMPLES];
+static size_t rf_raw_count;
+static uint32_t rf_raw_freq_hz;
+
+/* Pause the POCSAG sampler around any raw-RF call: it drives the same GDO0
+ * line and would otherwise decode garbage mid-capture/replay. */
+static void rf_raw_begin(void)
+{
+    ESP_ERROR_CHECK(gptimer_stop(sample_timer));
+}
+
+static void rf_raw_end(void)
+{
+    sample_wr = 0;
+    sample_rd = 0;
+    sync_shift = 0;
+    sync_bits = 0;
+    batch_locked = false;
+    codeword_bits = 0;
+    codeword_shift = 0;
+    ESP_ERROR_CHECK(gptimer_start(sample_timer));
+    reset_receiver_after_wake();
+}
+
+/* Send widths as one or more "<prefix> w1,w2,w3,...\n" notification lines. */
+static void ble_send_widths(const char *prefix, const uint16_t *widths, size_t count)
+{
+    char line[200];
+    size_t i = 0;
+    while (i < count) {
+        int n = snprintf(line, sizeof(line), "%s ", prefix);
+        while (i < count && (size_t)n < sizeof(line) - 8U) {
+            n += snprintf(line + n, sizeof(line) - (size_t)n,
+                          i + 1U < count ? "%u," : "%u\n", widths[i]);
+            i++;
+        }
+        pager_ble_send(line);
+    }
+}
+
+static bool parse_width_csv(char *csv, uint16_t *out, size_t max, size_t *out_count)
+{
+    size_t count = 0;
+    char *save = NULL;
+    for (char *tok = strtok_r(csv, ",", &save); tok; tok = strtok_r(NULL, ",", &save)) {
+        uint32_t value;
+        if (count >= max || !parse_u32(tok, 0xFFFFU, &value) || value == 0U)
+            return false;
+        out[count++] = (uint16_t)value;
+    }
+    *out_count = count;
+    return count > 0U;
+}
+#endif /* RF_RAW_ENABLE */
+
+/* ---------------------------- BLE commands ---------------------------- */
+
+static bool parse_u32(const char *text, uint32_t max, uint32_t *out)
+{
+    char *end;
+    if (!text || !*text)
+        return false;
+    unsigned long long v = strtoull(text, &end, 10);
+    if (*end || v > max)
+        return false;
+    *out = (uint32_t)v;
+    return true;
+}
+
+/* Accepts "433.92" (MHz) or "433920000" (Hz); a value with a dot or below 1000 is MHz. */
+static bool parse_frequency(const char *text, uint32_t *out_hz)
+{
+    char *end;
+    double v = strtod(text, &end);
+    if (end == text || *end)
+        return false;
+    double hz = (strchr(text, '.') || v < 1000.0) ? v * 1e6 : v;
+    if (hz < (double)TUNE_MIN_HZ || hz > (double)TUNE_MAX_HZ)
+        return false;
+    *out_hz = (uint32_t)(hz + 0.5);
+    return true;
+}
+
+static void ble_cmd_status(void)
+{
+    char battery[16] = "";
+#if BATTERY_MONITOR_ENABLE
+    if (battery_voltage_valid)
+        snprintf(battery, sizeof(battery), " BAT %u%%", battery_percent_now());
+#endif
+    pager_ble_printf("FREQ %lu.%03lu MHZ MYRIC %lu FILTER %s BAUD %u HIST %u%s\n",
+                     (unsigned long)(radio_frequency_hz / 1000000UL),
+                     (unsigned long)((radio_frequency_hz / 1000UL) % 1000UL),
+                     (unsigned long)my_ric, monitor_mode ? "ALL" : "MY",
+                     (unsigned)current_baud, history_count, battery);
+}
+
+static void ble_cmd_send(char *args)
+{
+#if !BLE_ALLOW_TX
+    (void)args;
+    pager_ble_send("ERR TX DISABLED IN BUILD\n");
+#else
+    char *text = args ? strchr(args, ' ') : NULL;
+    uint32_t ric;
+    if (text)
+        *text++ = '\0';
+    if (!text || !parse_u32(args, 0x1FFFFFU, &ric) || !*text) {
+        pager_ble_send("ERR USAGE: SEND <ric> <text>\n");
+        return;
+    }
+    if (strlen(text) > TX_MAX_MESSAGE_CHARS) {
+        pager_ble_printf("ERR TEXT OVER %u CHARS\n", (unsigned)TX_MAX_MESSAGE_CHARS);
+        return;
+    }
+    for (const char *c = text; *c; c++) {
+        if ((unsigned char)*c < 0x20U || (unsigned char)*c > 0x7EU) {
+            pager_ble_send("ERR ASCII ONLY\n");
+            return;
+        }
+    }
+    pager_ble_send("SENDING\n");
+    esp_err_t err = tx_send_page(ric, text);
+    pager_ble_send(err == ESP_OK ? "OK SENT\n" :
+                   err == ESP_ERR_INVALID_STATE ? "ERR WAIT FOR TX INTERVAL\n" :
+                   "ERR TX FAILED\n");
+#endif
+}
+
+static void ble_handle_command(char *line)
+{
+    while (*line == ' ')
+        line++;
+    char *args = strchr(line, ' ');
+    if (args) {
+        *args++ = '\0';
+        while (*args == ' ')
+            args++;
+    }
+    for (char *c = line; *c; c++)
+        *c = (char)((*c >= 'a' && *c <= 'z') ? *c - 32 : *c);
+    if (!*line)
+        return;
+
+    if (!strcmp(line, "HELP")) {
+        pager_ble_send("STATUS | HIST [n] | RICS\n"
+                       "SEND <ric> <text>\n"
+                       "FREQ <MHz> | MYRIC <ric> | FILTER ALL|MY | CLEAR\n"
+#if RF_RAW_ENABLE && BLE_ALLOW_RF_RAW
+                       "RFCAP [ms] [MHz] | RFPLAY [MHz] | RFSEND <MHz> <w,w,...>\n"
+#endif
+                       );
+    } else if (!strcmp(line, "STATUS")) {
+        ble_cmd_status();
+    } else if (!strcmp(line, "RICS")) {
+        for (size_t i = 0; i < ric_preset_count; i++)
+            pager_ble_printf("%lu %s\n", (unsigned long)ric_presets[i].ric,
+                             ric_presets[i].label);
+    } else if (!strcmp(line, "HIST")) {
+        uint32_t n = 3;
+        if (args && *args && !parse_u32(args, HISTORY_COUNT, &n)) {
+            pager_ble_send("ERR USAGE: HIST [n]\n");
+            return;
+        }
+        if (n > history_count)
+            n = history_count;
+        if (!n)
+            pager_ble_send("EMPTY\n");
+        for (uint32_t age = 0; age < n; age++) {
+            pager_message_t *m = history_at_age(age);
+            if (m)
+                pager_ble_printf("H%u %lu %s\n", (unsigned)age,
+                                 (unsigned long)m->ric, m->text);
+        }
+    } else if (!strcmp(line, "SEND")) {
+        ble_cmd_send(args);
+#if BLE_ALLOW_CONFIG
+    } else if (!strcmp(line, "FREQ")) {
+        uint32_t hz;
+        if (!args || !parse_frequency(args, &hz)) {
+            pager_ble_printf("ERR USAGE: FREQ <%lu-%lu MHz>\n",
+                             (unsigned long)(TUNE_MIN_HZ / 1000000UL),
+                             (unsigned long)(TUNE_MAX_HZ / 1000000UL));
+            return;
+        }
+        cc1101_retune(hz);
+        reset_receiver_after_wake();
+        ble_cmd_status();
+    } else if (!strcmp(line, "MYRIC")) {
+        uint32_t value;
+        if (!args || !parse_u32(args, 0x1FFFFFU, &value)) {
+            pager_ble_send("ERR USAGE: MYRIC <0-2097151>\n");
+            return;
+        }
+        ui_set_my_ric(value);
+        ble_cmd_status();
+    } else if (!strcmp(line, "FILTER")) {
+        bool all;
+        if (args && !strcasecmp(args, "ALL")) {
+            all = true;
+        } else if (args && !strcasecmp(args, "MY")) {
+            all = false;
+        } else {
+            pager_ble_send("ERR USAGE: FILTER ALL|MY\n");
+            return;
+        }
+        if (all != monitor_mode) {
+            monitor_mode = all;
+            history_count = 0;
+            history_head = 0;
+            history_cursor = 0;
+            text_page = 0;
+            history_storage_save();
+            setting_save_u8(FILTER_NVS_KEY, monitor_mode ? 1U : 0U);
+        }
+        ble_cmd_status();
+    } else if (!strcmp(line, "CLEAR")) {
+        history_count = 0;
+        history_head = 0;
+        history_cursor = 0;
+        text_page = 0;
+        history_storage_save();
+        pager_ble_send("OK CLEARED\n");
+#endif /* BLE_ALLOW_CONFIG */
+#if RF_RAW_ENABLE && BLE_ALLOW_RF_RAW
+    } else if (!strcmp(line, "RFCAP")) {
+        char *freq_arg = args ? strchr(args, ' ') : NULL;
+        if (freq_arg)
+            *freq_arg++ = '\0';
+        uint32_t ms = RF_RAW_CAPTURE_DEFAULT_MS;
+        uint32_t freq_hz = 0;
+        if (args && *args && !parse_u32(args, RF_RAW_CAPTURE_MAX_MS, &ms)) {
+            pager_ble_printf("ERR USAGE: RFCAP [1-%lu ms] [MHz]\n",
+                             (unsigned long)RF_RAW_CAPTURE_MAX_MS);
+            return;
+        }
+        if (freq_arg && *freq_arg && !parse_frequency(freq_arg, &freq_hz)) {
+            pager_ble_send("ERR BAD FREQUENCY\n");
+            return;
+        }
+        if (!ms)
+            ms = RF_RAW_CAPTURE_DEFAULT_MS;
+        pager_ble_send("CAPTURING\n");
+        rf_raw_begin();
+        esp_err_t err = pager_ook_capture(cc_dev, PIN_CC1101_GDO0, freq_hz, ms,
+                                          rf_raw_widths, RF_RAW_MAX_SAMPLES,
+                                          &rf_raw_count);
+        rf_raw_end();
+        if (err != ESP_OK) {
+            pager_ble_send("ERR CAPTURE FAILED\n");
+        } else {
+            rf_raw_freq_hz = freq_hz ? freq_hz : radio_frequency_hz;
+            pager_ble_printf("RFCAP %u %lu\n", (unsigned)rf_raw_count,
+                             (unsigned long)rf_raw_freq_hz);
+            ble_send_widths("RFD", rf_raw_widths, rf_raw_count);
+        }
+    } else if (!strcmp(line, "RFPLAY")) {
+        uint32_t freq_hz = 0;
+        if (args && *args && !parse_frequency(args, &freq_hz)) {
+            pager_ble_send("ERR BAD FREQUENCY\n");
+            return;
+        }
+        if (!rf_raw_count) {
+            pager_ble_send("ERR NO CAPTURE YET\n");
+            return;
+        }
+        pager_ble_send("PLAYING\n");
+        rf_raw_begin();
+        esp_err_t err = pager_ook_transmit(cc_dev, PIN_CC1101_GDO0,
+                                           freq_hz ? freq_hz : rf_raw_freq_hz,
+                                           rf_raw_widths, rf_raw_count);
+        rf_raw_end();
+        pager_ble_send(err == ESP_OK ? "OK PLAYED\n" : "ERR PLAY FAILED\n");
+    } else if (!strcmp(line, "RFSEND")) {
+        char *csv = args ? strchr(args, ' ') : NULL;
+        uint32_t freq_hz;
+        if (csv)
+            *csv++ = '\0';
+        size_t count = 0;
+        uint16_t widths[RF_RAW_SEND_MAX_PULSES];
+        if (!csv || !*csv || !parse_frequency(args, &freq_hz) ||
+            !parse_width_csv(csv, widths, RF_RAW_SEND_MAX_PULSES, &count)) {
+            pager_ble_printf("ERR USAGE: RFSEND <MHz> <w,w,...> (max %u pulses)\n",
+                             (unsigned)RF_RAW_SEND_MAX_PULSES);
+            return;
+        }
+        pager_ble_send("SENDING\n");
+        rf_raw_begin();
+        esp_err_t err = pager_ook_transmit(cc_dev, PIN_CC1101_GDO0, freq_hz,
+                                           widths, count);
+        rf_raw_end();
+        pager_ble_send(err == ESP_OK ? "OK SENT\n" : "ERR SEND FAILED\n");
+#endif /* RF_RAW_ENABLE && BLE_ALLOW_RF_RAW */
+    } else {
+        pager_ble_send("ERR UNKNOWN COMMAND, TRY HELP\n");
+    }
+    ui_render();
+}
+
+static void ble_service(void)
+{
+    uint32_t pin = pager_ble_passkey();
+    if (pin != ble_shown_passkey) {
+        ble_shown_passkey = pin;
+        ui_note_activity();
+        ui_render();
+    }
+
+    char line[BLE_CMD_MAX_LEN];
+    while (pager_ble_next_command(line, sizeof(line))) {
+        char *save = NULL;
+        for (char *part = strtok_r(line, "\r\n", &save); part;
+             part = strtok_r(NULL, "\r\n", &save))
+            ble_handle_command(part);
+    }
 }
 
 /* -------------------------------- main -------------------------------- */
@@ -1785,10 +2272,21 @@ void app_main(void)
 
     start_sampler();
 
+    if (ble_enabled && pager_ble_start() != ESP_OK)
+        ble_enabled = false;
+
     TickType_t last_status = xTaskGetTickCount();
     TickType_t last_battery_read = last_status;
+    int rssi_peak_dbm = -200;
 
     while (1) {
+        {
+            uint8_t raw = cc_read_status(0x34); /* RSSI */
+            int dbm = (raw >= 128 ? (int)raw - 256 : (int)raw) / 2 - RSSI_OFFSET_DBM;
+            if (dbm > rssi_peak_dbm)
+                rssi_peak_dbm = dbm;
+        }
+
         while (sample_rd != sample_wr) {
             uint32_t rd = sample_rd;
             uint8_t s = sample_buf[rd & SAMPLE_BUF_MASK];
@@ -1796,24 +2294,26 @@ void app_main(void)
             process_sample(s);
         }
 
+        ble_service();
         ui_poll_button();
         ui_update_alert();
         ui_update_display_flash();
         ui_idle_power_down();
         receiver_light_sleep_check();
 
-        if (xTaskGetTickCount() - last_battery_read >= pdMS_TO_TICKS(5000)) {
+        if (xTaskGetTickCount() - last_battery_read >= pdMS_TO_TICKS(BATTERY_READ_INTERVAL_MS)) {
             last_battery_read = xTaskGetTickCount();
             battery_adc_update();
         }
 
-        if (xTaskGetTickCount() - last_status >= pdMS_TO_TICKS(5000)) {
+        if (xTaskGetTickCount() - last_status >= pdMS_TO_TICKS(STATUS_LOG_INTERVAL_MS)) {
             last_status = xTaskGetTickCount();
             unsigned edge_period_avg = edge_period_count
                 ? edge_period_sum / edge_period_count : 0;
             ESP_LOGI(TAG,
                      "baud=%u samples=%lu dropped=%lu history=%u "
-                     "GDO_edges=%lu period_samples=%lu..%lu avg=%u",
+                     "GDO_edges=%lu period_samples=%lu..%lu avg=%u "
+                     "in_window=%lu best_run=%u/12 rssi_peak=%d dBm marc=0x%02X",
                      (unsigned)current_baud,
                      (unsigned long)sample_wr,
                      (unsigned long)sample_drops,
@@ -1821,8 +2321,15 @@ void app_main(void)
                      (unsigned long)observed_edges,
                      (unsigned long)(edge_period_count ? edge_period_min : 0),
                      (unsigned long)edge_period_max,
-                     edge_period_avg);
+                     edge_period_avg,
+                     (unsigned long)edges_in_window,
+                     best_baud_run,
+                     rssi_peak_dbm,
+                     cc_read_status(0x35) & 0x1FU); /* MARCSTATE, 0x0D = RX */
             observed_edges = 0;
+            edges_in_window = 0;
+            best_baud_run = 0;
+            rssi_peak_dbm = -200;
             edge_period_sum = 0;
             edge_period_min = UINT32_MAX;
             edge_period_max = 0;

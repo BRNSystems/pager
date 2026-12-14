@@ -84,6 +84,8 @@ Edit `ric_presets[]` and `tx_message_presets[]` in `main/pager_presets.c`. The s
 
 - `pager_config.h`: board pins and build-time radio, battery, and TX settings.
 - `pager_presets.c` / `pager_presets.h`: editable RIC and outbound message lists.
+- `pager_ble.c` / `pager_ble.h`: NimBLE GATT server, pairing, command queue.
+- `pager_ook.c` / `pager_ook.h`: raw OOK/ASK capture and replay for the `RFCAP`/`RFPLAY`/`RFSEND` BLE commands.
 - `pager_tx.c` / `pager_tx.h`: CC1101 asynchronous POCSAG test framing and RX restoration.
 - `pocsag_bch.c` / `pocsag_bch.h`: POCSAG BCH/parity correction.
 - `main.c`: application startup, receiver bitstream/state machine, NVS history, display, controls, and module coordination.
@@ -96,18 +98,49 @@ The firmware stores the eight-entry message ring in the default NVS partition. S
 
 The ESP32-H2 has 4 MB of flash, and `sdkconfig` now sets the ESP image header flash size to 4 MB. The existing single-app partition layout is retained: it provides a 1 MB factory application partition plus the standard NVS and PHY partitions. The remaining flash is currently unused; the firmware does not resize partitions automatically.
 
+## BLE Phone Control
+
+An optional NimBLE peripheral lets a phone read incoming pages and control the device. It exposes the Nordic UART Service (`6E400001-B5A3-F393-E0A9-E50E24DCCA9E`), so generic apps such as nRF Connect or Serial Bluetooth Terminal work: write text commands to the RX characteristic, subscribe to the TX characteristic for replies and pages.
+
+BLE is **off at first boot** (`BLE_DEFAULT_ENABLE 0`). Turn it on from the menu (`BLE: ON/OFF`); the choice is saved in NVS. While a phone is connected the MCU cannot light-sleep; while merely advertising it still can (BLE sleep + BT wakeup), at the cost of some current and connection latency. Set `BLE_ENABLE 0` to compile it out.
+
+**Pairing:** with `BLE_REQUIRE_PAIRING 1` (default) every command needs an encrypted, authenticated link, because a command can key the transmitter. When a phone pairs, the OLED wakes and shows a 6-digit PIN to enter on the phone. Bonds are stored in NVS. `BLE_FIXED_PASSKEY` can set a fixed PIN for testing, but it is weak.
+
+| Command | Action |
+| --- | --- |
+| `HELP`, `STATUS`, `RICS` | Command list; frequency / own RIC / filter / baud / history count; RIC presets |
+| `HIST [n]` | Latest `n` saved messages (default 3) |
+| `SEND <ric> <text>` | Transmit one page (ASCII, at most `TX_MAX_MESSAGE_CHARS`, honours `TX_MIN_INTERVAL_MS`) |
+| `FREQ <MHz>` | Retune RX/TX within `TUNE_MIN_HZ`..`TUNE_MAX_HZ`; saved in NVS |
+| `MYRIC <ric>` | Set own RIC to any value 0..2097151; saved in NVS |
+| `FILTER ALL\|MY` | Monitor all RICs or only own RIC (clears history) |
+| `CLEAR` | Erase message history |
+| `RFCAP [ms] [MHz]` | Record a raw 433 MHz OOK/ASK pulse train (CC1101 switched to ASK for the call, restored after); reports the pulse list |
+| `RFPLAY [MHz]` | Replay the last `RFCAP` without re-uploading it |
+| `RFSEND <MHz> <w,w,...>` | Replay a pulse list sent from the phone (pulse widths in microseconds, alternating on/off, starting "on") |
+
+### RF Raw Capture/Replay
+
+`RFCAP`/`RFPLAY`/`RFSEND` are a small "Flipper-style" 433 MHz raw tool for OOK/ASK remotes (garage doors, doorbells, sockets, weather sensors). The firmware only records or replays the pulse train on `main/pager_ook.c`; it does **not** decode any protocol — that is left to the phone side, deliberately offloaded rather than attempted on the MCU. `RFCAP` reports `RFCAP <count> <freq_hz>` followed by `RFD <w,w,...>` lines (widths in microseconds, alternating on/off starting "on"); `RFPLAY` replays the last capture; `RFSEND` takes a pulse list directly (bounded by `RF_RAW_SEND_MAX_PULSES` per line — use `RFCAP`+`RFPLAY` for longer captures). The CC1101 is switched to ASK/OOK and back to the POCSAG 2-FSK receiver configuration for each call; `BLE_ALLOW_RF_RAW` and `RF_RAW_ENABLE` gate it independently of paging TX.
+
+Each decoded page is pushed to the phone as `RX <ric> F<function> <text>`. Commands are case-insensitive and need no line ending. `BLE_ALLOW_TX` and `BLE_ALLOW_CONFIG` can disable SEND or the config commands at build time.
+
+**Companion app:** `companion/index.html` is a single-file Web Bluetooth page (about 70 lines, no install, no dependencies). Open it in Chrome or Edge on Android or desktop, tap Connect, pair with the PIN shown on the OLED, then send pages, set the frequency or read history; incoming pages appear in the log. Web Bluetooth needs a secure context: `file://` works on desktop, and on Android serve it over HTTPS (for example GitHub Pages). iOS Safari does not support Web Bluetooth.
+
 ## Configuration
 
-Important hardware and feature definitions are in `main/pager_config.h`:
+All build-time settings are in `main/pager_config.h`, grouped into Radio, Transmitter, UI/power, Battery, BLE and Receiver. Each is wrapped in `#ifndef`, so it can be overridden from `main/CMakeLists.txt` (`target_compile_definitions(${COMPONENT_LIB} PRIVATE BLE_DEVICE_NAME="X")`) without editing the header. Highlights:
 
-- `RF_FREQ_HZ`: startup receive frequency.
-- `TUNE_MIN_HZ`, `TUNE_MAX_HZ`, `TUNE_STEP_HZ`: menu tuner range and step.
-- `MY_RIC`: default own address and first RIC preset; edit `ric_presets[]` for other choices.
-- `POCSAG_TX_ENABLE`: enables the explicit TX menu action.
-- `TX_MIN_INTERVAL_MS`, `TX_MAX_MESSAGE_CHARS`, `TX_PATABLE_VALUE`: TX interval, size, and CC1101 power-table entry.
-- `BATTERY_MONITOR_ENABLE`: battery voltage reading, disabled by default.
-- `BATTERY_DIVIDER_TOP_OHMS`, `BATTERY_DIVIDER_BOTTOM_OHMS`: installed divider resistor values.
-- `OLED_IDLE_OFF_MS`: OLED timeout.
+- Radio: `RF_FREQ_HZ`, `CC1101_XTAL_HZ`, `TUNE_MIN_HZ/MAX_HZ/STEP_HZ`, `CC1101_MDMCFG4/MDMCFG3/DEVIATN`, `RSSI_OFFSET_DBM`, `MY_RIC`.
+- TX: `POCSAG_TX_ENABLE`, `TX_MIN_INTERVAL_MS`, `TX_MAX_MESSAGE_CHARS`, `TX_PATABLE_VALUE`, `TX_BATCH_COUNT`, `TX_PREAMBLE_BITS`, `TX_BAUD_RATE`.
+- UI/power: `OLED_IDLE_OFF_MS`, `LIGHT_SLEEP_DEFAULT_ENABLE`, `MONITOR_MODE_DEFAULT`, alert and flash timing, `BUTTON_DEBOUNCE_MS`, `BUTTON_LONG_PRESS_MS`, `STATUS_LOG_INTERVAL_MS`.
+- Battery: `BATTERY_MONITOR_ENABLE`, divider resistors, `BATTERY_EMPTY_MV/FULL_MV`, `BATTERY_READ_INTERVAL_MS`.
+- BLE: `BLE_ENABLE`, `BLE_DEFAULT_ENABLE`, `BLE_DEVICE_NAME`, `BLE_REQUIRE_PAIRING`, `BLE_FIXED_PASSKEY`, `BLE_BONDING`, `BLE_ALLOW_TX`, `BLE_ALLOW_CONFIG`, `BLE_ALLOW_RF_RAW`, `BLE_NOTIFY_RX`, `BLE_NOTIFY_ALL_RICS`, `BLE_ADV_INTERVAL_MS`, `BLE_PREFERRED_MTU`.
+- RF raw: `RF_RAW_ENABLE`, `RF_RAW_MAX_SAMPLES`, `RF_RAW_CAPTURE_DEFAULT_MS`, `RF_RAW_CAPTURE_MAX_MS`, `RF_RAW_SEND_MAX_PULSES`.
+
+Settings stored in NVS and applied at boot (the macro is only the first-boot default): own RIC, frequency, filter mode, light sleep, BLE on/off.
+
+`sdkconfig.defaults` enables the NimBLE options the firmware needs. `sdkconfig` is git-ignored: an existing one keeps its old values, so delete it (or enable `CONFIG_BT_NIMBLE_*` via `idf.py menuconfig`) after pulling this change.
 
 The firmware assumes a 26 MHz CC1101 crystal. Confirm the crystal and signal frequency for your hardware. The frequency tuner changes the receiver and transmitter frequency.
 
@@ -125,4 +158,4 @@ The component dependencies include the ESP-IDF GPIO, SPI, GPTimer, ADC, NVS, ROM
 
 ## Limitations
 
-This is a proof of concept, not a certified pager or radio product. Reception quality depends on CC1101 configuration, antenna, RF environment, and signal timing. The TX path has not been validated over the air against every CC1101 module/crystal/antenna combination. Own-RIC selection and message history persist in NVS; menu modes and tuned frequency do not persist across reboot.
+This is a proof of concept, not a certified pager or radio product. Reception quality depends on CC1101 configuration, antenna, RF environment, and signal timing. The TX path has not been validated over the air against every CC1101 module/crystal/antenna combination. Own RIC, frequency, filter mode, sleep, BLE state and message history persist in NVS. BLE has been compile-tested only; pairing and notification behaviour still need checking on a phone.

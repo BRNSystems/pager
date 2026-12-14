@@ -1,0 +1,46 @@
+<!DOCTYPE html>
+<html lang="en"><head><meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>H2 Pager</title>
+<style>
+body{font:16px system-ui;margin:0 auto;max-width:480px;padding:12px;background:#111;color:#eee}
+button,input{font:inherit;padding:10px;margin:3px 0;border-radius:6px;border:1px solid #555;background:#222;color:#eee}
+button{background:#2a5;border:0;color:#fff} button:disabled{background:#444}
+input{width:100%;box-sizing:border-box} .row{display:flex;gap:6px} .row>*{flex:1}
+#log{height:50vh;overflow:auto;background:#000;padding:8px;font:13px monospace;white-space:pre-wrap;border-radius:6px}
+.rx{color:#6f6}.err{color:#f66}.tx{color:#8af}
+</style></head><body>
+<h3>H2 Pager <small id="st">disconnected</small></h3>
+<button id="conn" style="width:100%">Connect</button>
+<div id="log"></div>
+<div class="row"><input id="ric" placeholder="RIC" inputmode="numeric"><input id="txt" placeholder="Message (max 32)" maxlength="32" style="flex:3"></div>
+<div class="row"><button data-s="1">Send page</button><button data-c="STATUS">Status</button><button data-c="HIST 5">History</button></div>
+<div class="row"><input id="freq" placeholder="MHz" inputmode="decimal"><button data-f="1">Set freq</button><button data-c="MYRIC">My RIC…</button></div>
+<script>
+const U=s=>`6e400${s}-b5a3-f393-e0a9-e50e24dcca9e`, $=id=>document.getElementById(id);
+let rx, dev, buf='';
+const log=(t,c='')=>{const d=document.createElement('div');d.className=c;d.textContent=t;$('log').append(d);$('log').scrollTop=1e9};
+const on=v=>{for(const b of document.querySelectorAll('button:not(#conn)'))b.disabled=!v;
+  $('st').textContent=v?'connected':'disconnected';$('conn').textContent=v?'Disconnect':'Connect'};
+async function send(c){ if(!rx)return; log('> '+c,'tx'); try{await rx.writeValueWithResponse(new TextEncoder().encode(c))}catch(e){log(e.message,'err')} }
+$('conn').onclick=async()=>{
+  if(dev?.gatt.connected){dev.gatt.disconnect();return}
+  try{
+    dev=await navigator.bluetooth.requestDevice({filters:[{services:[U('001')]}]});
+    dev.ongattserverdisconnected=()=>{rx=null;on(0);log('disconnected')};
+    const svc=await (await dev.gatt.connect()).getPrimaryService(U('001'));
+    rx=await svc.getCharacteristic(U('002'));
+    const tx=await svc.getCharacteristic(U('003'));
+    tx.oncharacteristicvaluechanged=e=>{buf+=new TextDecoder().decode(e.target.value);
+      let i;while((i=buf.indexOf('\n'))>=0){const l=buf.slice(0,i);buf=buf.slice(i+1);log(l,l.startsWith('RX')?'rx':l.startsWith('ERR')?'err':'')}};
+    await tx.startNotifications(); on(1); log('connected'); send('STATUS');
+  }catch(e){log(e.message,'err')}
+};
+document.onclick=e=>{const b=e.target;
+  if(b.dataset.c==='MYRIC'){const r=prompt('Own RIC (0-2097151)');if(r)send('MYRIC '+r)}
+  else if(b.dataset.c)send(b.dataset.c);
+  else if(b.dataset.s){if($('ric').value&&$('txt').value)send(`SEND ${$('ric').value} ${$('txt').value}`)}
+  else if(b.dataset.f&&$('freq').value)send('FREQ '+$('freq').value)};
+if(!navigator.bluetooth){log('Web Bluetooth unsupported: use Chrome/Edge (Android or desktop).','err');$('conn').disabled=true}
+on(0);
+</script></body></html>

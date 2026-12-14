@@ -1,0 +1,36 @@
+#pragma once
+
+#include <stdbool.h>
+#include <stddef.h>
+#include <stdint.h>
+
+#include "esp_err.h"
+
+/*
+ * BLE phone control over a Nordic-UART-style GATT service.
+ *
+ * The BLE host runs in its own task and never touches the radio, display or
+ * NVS. Writes are queued as text lines; the main loop drains them with
+ * pager_ble_next_command() and answers with pager_ble_printf().
+ */
+
+/* True when the build includes BLE (BLE_ENABLE). */
+bool pager_ble_supported(void);
+
+/* Bring the stack up and start advertising / shut it down again. */
+esp_err_t pager_ble_start(void);
+void pager_ble_stop(void);
+
+bool pager_ble_active(void);
+/* A phone is connected and (if required) paired + encrypted. */
+bool pager_ble_authorized(void);
+bool pager_ble_connected(void);
+/* Non-zero while a pairing PIN must be shown to the user; changes on new PIN. */
+uint32_t pager_ble_passkey(void);
+
+/* Pop one queued command line (NUL-terminated). Returns false when empty. */
+bool pager_ble_next_command(char *out, size_t out_len);
+
+/* Send text to the phone (split across notifications). No-op if not authorized. */
+void pager_ble_send(const char *text);
+void pager_ble_printf(const char *fmt, ...) __attribute__((format(printf, 1, 2)));

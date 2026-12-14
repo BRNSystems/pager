@@ -66,6 +66,14 @@ env/
 .ccls-cache/
 compile_commands.json
 
+# Android/Gradle (companion-android/)
+local.properties
+.gradle/
+*.apk
+*.aab
+.cxx/
+captures/
+
 # Windows specific
 Thumbs.db
 ehthumbs.db

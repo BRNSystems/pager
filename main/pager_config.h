@@ -22,36 +22,221 @@
 #define PIN_STATUS_LED      GPIO_NUM_13
 #define PIN_NEOPIXEL        GPIO_NUM_8
 
-/* RF defaults and menu tuning range. */
-#define RF_FREQ_HZ          435000000UL
-#define CC1101_XTAL_HZ      26000000UL
-#define TUNE_MIN_HZ         433000000UL
-#define TUNE_MAX_HZ         435500000UL
+/*
+ * Build-time configuration.
+ *
+ * Every tunable below is wrapped in #ifndef, so you can override any of them
+ * without editing this file, e.g. in main/CMakeLists.txt:
+ *     target_compile_definitions(${COMPONENT_LIB} PRIVATE BLE_DEVICE_NAME="MyPager")
+ * Values that the user can also change at run time (menu / BLE) are marked
+ * [NVS]; the macro then only sets the first-boot default.
+ */
+
+/* ------------------------------ Radio -------------------------------- */
+#ifndef RF_FREQ_HZ
+#define RF_FREQ_HZ          433920000UL   /* [NVS] startup frequency */
+#endif
+#ifndef CC1101_XTAL_HZ
+#define CC1101_XTAL_HZ      26000000UL    /* crystal fitted on the CC1101 module */
+#endif
+#ifndef TUNE_MIN_HZ
+#define TUNE_MIN_HZ         433000000UL   /* tuner / BLE FREQ lower bound */
+#endif
+#ifndef TUNE_MAX_HZ
+#define TUNE_MAX_HZ         435500000UL   /* tuner / BLE FREQ upper bound */
+#endif
+#ifndef TUNE_STEP_HZ
 #define TUNE_STEP_HZ        25000UL
-#define MY_RIC              1234567UL
+#endif
+#ifndef MY_RIC
+#define MY_RIC              1234567UL     /* default own address */
+#endif
+#ifndef CC1101_MDMCFG4
+#define CC1101_MDMCFG4      0xB5          /* channel bandwidth + data-rate exponent */
+#endif
+#ifndef CC1101_MDMCFG3
+#define CC1101_MDMCFG3      0x83          /* data-rate mantissa */
+#endif
+#ifndef CC1101_DEVIATN
+#define CC1101_DEVIATN      0x15          /* FSK deviation (receiver) */
+#endif
+#ifndef RSSI_OFFSET_DBM
+#define RSSI_OFFSET_DBM     74            /* CC1101 RSSI offset, 433 MHz */
+#endif
 
+/* ---------------------------- Transmitter ---------------------------- */
 /* Add the test RICs you control in pager_presets.c. */
+#ifndef POCSAG_TX_ENABLE
 #define POCSAG_TX_ENABLE    1
-#define TX_MIN_INTERVAL_MS  10000U
+#endif
+#ifndef TX_MIN_INTERVAL_MS
+#define TX_MIN_INTERVAL_MS  10000U        /* duty-cycle guard between sends */
+#endif
+#ifndef TX_MAX_MESSAGE_CHARS
 #define TX_MAX_MESSAGE_CHARS 32U
-#define TX_PATABLE_VALUE    0xC0U /* CC1101 high-power entry for the 433 MHz band */
-#define TX_BATCH_COUNT      3U
+#endif
+#ifndef TX_PATABLE_VALUE
+#define TX_PATABLE_VALUE    0xC0U         /* high-power entry for the 433 MHz band */
+#endif
+#ifndef TX_BATCH_COUNT
+#define TX_BATCH_COUNT      3U            /* 16 codewords per batch */
+#endif
+#ifndef TX_PREAMBLE_BITS
+#define TX_PREAMBLE_BITS    576U          /* POCSAG standard: 576 alternating bits */
+#endif
+#ifndef TX_BAUD_RATE
+#define TX_BAUD_RATE        1200U
+#endif
 
+/* ----------------------- UI, alerts and power ------------------------ */
+#ifndef OLED_IDLE_OFF_MS
 #define OLED_IDLE_OFF_MS    5000U
+#endif
+/* Light sleep drops the USB-Serial/JTAG link; toggle at runtime in the menu. */
+#ifndef LIGHT_SLEEP_DEFAULT_ENABLE
+#define LIGHT_SLEEP_DEFAULT_ENABLE 1      /* [NVS] */
+#endif
+#ifndef MONITOR_MODE_DEFAULT
+#define MONITOR_MODE_DEFAULT 1            /* [NVS] 1 = show every RIC, 0 = own RIC only */
+#endif
+#ifndef OWN_PAGE_ALERT_MS
 #define OWN_PAGE_ALERT_MS   3000U
+#endif
+#ifndef RX_DISPLAY_FLASHES
 #define RX_DISPLAY_FLASHES  4U
+#endif
+#ifndef RX_DISPLAY_FLASH_MS
 #define RX_DISPLAY_FLASH_MS 120U
+#endif
+#ifndef BUTTON_DEBOUNCE_MS
+#define BUTTON_DEBOUNCE_MS  30U
+#endif
+#ifndef BUTTON_LONG_PRESS_MS
+#define BUTTON_LONG_PRESS_MS 700U
+#endif
+#ifndef STATUS_LOG_INTERVAL_MS
+#define STATUS_LOG_INTERVAL_MS 5000U      /* serial RX statistics line */
+#endif
 
+/* ------------------------------ Battery ------------------------------ */
 /* Enable only with a battery divider wired BAT+ -> GPIO2 -> GND. */
+#ifndef BATTERY_MONITOR_ENABLE
 #define BATTERY_MONITOR_ENABLE 0
+#endif
+#ifndef BATTERY_DIVIDER_TOP_OHMS
 #define BATTERY_DIVIDER_TOP_OHMS    100000U
+#endif
+#ifndef BATTERY_DIVIDER_BOTTOM_OHMS
 #define BATTERY_DIVIDER_BOTTOM_OHMS 100000U
+#endif
+#ifndef BATTERY_EMPTY_MV
+#define BATTERY_EMPTY_MV    3300U         /* reported as 0 % */
+#endif
+#ifndef BATTERY_FULL_MV
+#define BATTERY_FULL_MV     4200U         /* reported as 100 % */
+#endif
+#ifndef BATTERY_READ_INTERVAL_MS
+#define BATTERY_READ_INTERVAL_MS 5000U
+#endif
 
+/* ------------------------- BLE phone control ------------------------- */
+/*
+ * BLE_ENABLE=0 compiles the whole BLE stack out (no radio, no RAM, light
+ * sleep unaffected). With BLE_ENABLE=1 BLE is still OFF at first boot unless
+ * BLE_DEFAULT_ENABLE=1; toggle it from the menu ("BLE: ON/OFF").
+ * Light sleep is blocked only while a phone is connected; advertising alone
+ * lets the MCU sleep (BT wakeup), with some added connect latency.
+ *
+ * Service: Nordic UART (NUS) layout, works with nRF Connect, Serial Bluetooth
+ * Terminal, etc. Write text commands to RX, read replies/pages from TX
+ * notifications. Send HELP for the command list.
+ */
+#ifndef BLE_ENABLE
+#define BLE_ENABLE          1
+#endif
+#ifndef BLE_DEFAULT_ENABLE
+#define BLE_DEFAULT_ENABLE  0             /* [NVS] */
+#endif
+#ifndef BLE_DEVICE_NAME
+#define BLE_DEVICE_NAME     "H2 Pager"
+#endif
+/* Pairing: 1 = require an encrypted, MITM-protected link before any command.
+ * The phone must enter the 6-digit PIN that the OLED shows during pairing.
+ * Leave on: an unauthenticated peer could otherwise key the transmitter. */
+#ifndef BLE_REQUIRE_PAIRING
+#define BLE_REQUIRE_PAIRING 1
+#endif
+/* 0 = random PIN each pairing; 1..999999 = fixed PIN (weak, test only). */
+#ifndef BLE_FIXED_PASSKEY
+#define BLE_FIXED_PASSKEY   0
+#endif
+#ifndef BLE_BONDING
+#define BLE_BONDING         1             /* remember paired phones in NVS */
+#endif
+#ifndef BLE_ALLOW_TX
+#define BLE_ALLOW_TX        1             /* allow the SEND command */
+#endif
+#ifndef BLE_ALLOW_CONFIG
+#define BLE_ALLOW_CONFIG    1             /* allow FREQ / MYRIC / FILTER / CLEAR */
+#endif
+#ifndef BLE_NOTIFY_RX
+#define BLE_NOTIFY_RX       1             /* push each decoded page to the phone */
+#endif
+#ifndef BLE_NOTIFY_ALL_RICS
+#define BLE_NOTIFY_ALL_RICS 1             /* 0 = only pages for my RIC */
+#endif
+#ifndef BLE_ADV_INTERVAL_MS
+#define BLE_ADV_INTERVAL_MS 100
+#endif
+#ifndef BLE_CMD_MAX_LEN
+#define BLE_CMD_MAX_LEN     220U          /* longest command line, sized for a short RFSEND */
+#endif
+#ifndef BLE_CMD_QUEUE_DEPTH
+#define BLE_CMD_QUEUE_DEPTH 4U
+#endif
+#ifndef BLE_PREFERRED_MTU
+#define BLE_PREFERRED_MTU   185           /* also set CONFIG_BT_NIMBLE_ATT_PREFERRED_MTU */
+#endif
+
+/* --------------------- RF raw capture/replay (OOK) -------------------- */
+/*
+ * "Flipper-style" 433 MHz raw capture/replay, offloaded to the phone: the
+ * firmware only records or replays pulse widths (microseconds, alternating
+ * on/off) over BLE via pager_ook.c; it does not decode any protocol. RFCAP
+ * captures, RFPLAY replays the last capture (no re-upload needed), RFSEND
+ * replays a pulse list the phone sends. Builds on top of POCSAG_TX_ENABLE's
+ * CC1101 wiring but needs no POCSAG TX; see BLE_ALLOW_RF_RAW to gate it
+ * separately from SEND.
+ */
+#ifndef RF_RAW_ENABLE
+#define RF_RAW_ENABLE            1
+#endif
+#ifndef RF_RAW_MAX_SAMPLES
+#define RF_RAW_MAX_SAMPLES       1024U    /* pulse widths kept per capture (2 bytes each) */
+#endif
+#ifndef RF_RAW_CAPTURE_DEFAULT_MS
+#define RF_RAW_CAPTURE_DEFAULT_MS 1000U
+#endif
+#ifndef RF_RAW_CAPTURE_MAX_MS
+#define RF_RAW_CAPTURE_MAX_MS    8000U
+#endif
+#ifndef RF_RAW_SEND_MAX_PULSES
+#define RF_RAW_SEND_MAX_PULSES   96U      /* pulses accepted directly in one RFSEND line */
+#endif
+#ifndef BLE_ALLOW_RF_RAW
+#define BLE_ALLOW_RF_RAW         1        /* allow RFCAP / RFPLAY / RFSEND */
+#endif
+
+/* ----------------------------- Receiver ------------------------------ */
 #define SAMPLE_TIMER_HZ     1000000UL
+#ifndef SAMPLE_PERIOD_TICKS
 #define SAMPLE_PERIOD_TICKS 52UL
+#endif
 #define SAMPLE_RATE_HZ      (SAMPLE_TIMER_HZ / SAMPLE_PERIOD_TICKS)
-#define SAMPLE_BUF_SIZE     16384U
+#define SAMPLE_BUF_SIZE     16384U        /* must be a power of two */
 #define SAMPLE_BUF_MASK     (SAMPLE_BUF_SIZE - 1U)
 #define SPI_TRANSFER_CHUNK  64U
-#define HISTORY_COUNT       8
+#ifndef HISTORY_COUNT
+#define HISTORY_COUNT       8             /* changing it invalidates saved history */
+#endif
 #define MESSAGE_SIZE        160
