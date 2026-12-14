@@ -86,6 +86,7 @@ Edit `ric_presets[]` and `tx_message_presets[]` in `main/pager_presets.c`. The s
 - `pager_presets.c` / `pager_presets.h`: editable RIC and outbound message lists.
 - `pager_ble.c` / `pager_ble.h`: NimBLE GATT server, pairing, command queue.
 - `pager_ook.c` / `pager_ook.h`: raw OOK/ASK capture and replay for the `RFCAP`/`RFPLAY`/`RFSEND` BLE commands.
+- `pager_rfcode.c` / `pager_rfcode.h`: fixed-code (non-rolling) protocol decode/encode for `RFDECODE`/`RFCODESEND`/`RFLOG`.
 - `pager_tx.c` / `pager_tx.h`: CC1101 asynchronous POCSAG test framing and RX restoration.
 - `pocsag_bch.c` / `pocsag_bch.h`: POCSAG BCH/parity correction.
 - `main.c`: application startup, receiver bitstream/state machine, NVS history, display, controls, and module coordination.
@@ -118,10 +119,21 @@ BLE is **off at first boot** (`BLE_DEFAULT_ENABLE 0`). Turn it on from the menu 
 | `RFCAP [ms] [MHz]` | Record a raw 433 MHz OOK/ASK pulse train (CC1101 switched to ASK for the call, restored after); reports the pulse list |
 | `RFPLAY [MHz]` | Replay the last `RFCAP` without re-uploading it |
 | `RFSEND <MHz> <w,w,...>` | Replay a pulse list sent from the phone (pulse widths in microseconds, alternating on/off, starting "on") |
+| `RFDECODE` | Re-run the fixed-code decoder on the last `RFCAP` |
+| `RFCODESEND <protocol> <hex> [T us] [repeats] [MHz]` | Transmit a 24-bit code directly in the named protocol, no raw pulse list needed |
+| `RFLOG ON\|OFF\|STATUS` | Background sniffer: repeats short listen windows and logs whatever it decodes to flash instead of receiving pages |
+| `RFLOGREAD [n]` | Read back the last `n` (default all) entries the logger saved |
+| `RFLOGCLEAR` | Erase the saved RF log |
 
 ### RF Raw Capture/Replay
 
-`RFCAP`/`RFPLAY`/`RFSEND` are a small "Flipper-style" 433 MHz raw tool for OOK/ASK remotes (garage doors, doorbells, sockets, weather sensors). The firmware only records or replays the pulse train on `main/pager_ook.c`; it does **not** decode any protocol — that is left to the phone side, deliberately offloaded rather than attempted on the MCU. `RFCAP` reports `RFCAP <count> <freq_hz>` followed by `RFD <w,w,...>` lines (widths in microseconds, alternating on/off starting "on"); `RFPLAY` replays the last capture; `RFSEND` takes a pulse list directly (bounded by `RF_RAW_SEND_MAX_PULSES` per line — use `RFCAP`+`RFPLAY` for longer captures). The CC1101 is switched to ASK/OOK and back to the POCSAG 2-FSK receiver configuration for each call; `BLE_ALLOW_RF_RAW` and `RF_RAW_ENABLE` gate it independently of paging TX.
+`RFCAP`/`RFPLAY`/`RFSEND` are a small "Flipper-style" 433 MHz raw tool for OOK/ASK remotes (garage doors, doorbells, sockets, weather sensors). The firmware records or replays the pulse train on `main/pager_ook.c`; most protocols are left for the phone to decode, deliberately offloaded rather than attempted on the MCU. `RFCAP` reports `RFCAP <count> <freq_hz>` followed by `RFD <w,w,...>` lines (widths in microseconds, alternating on/off starting "on"); `RFPLAY` replays the last capture; `RFSEND` takes a pulse list directly (bounded by `RF_RAW_SEND_MAX_PULSES` per line — use `RFCAP`+`RFPLAY` for longer captures). The CC1101 is switched to ASK/OOK and back to the POCSAG 2-FSK receiver configuration for each call; `BLE_ALLOW_RF_RAW` and `RF_RAW_ENABLE` gate it independently of paging TX.
+
+A family of fixed-code (non-rolling) protocols is decoded/encoded on-device, in `main/pager_rfcode.c`: one short pulse `T`, a sync pair, then 24 data bits each an on/off pair whose ratio tells 0 from 1, sent several times back to back — the encoding behind most cheap 433 MHz sockets, doorbells, PIRs and garage/barrier remotes. **Princeton** (PT2262/EV1527) is the one widely documented, named member; `FIXED-B`/`FIXED-C`/`FIXED-D` are sibling ratio variants seen on similar chips, named generically because they're best-effort matches for a *family* of encoders rather than a guarantee of exact compatibility with one specific part. `RFCAP` tries every known protocol on the capture and reports `<PROTOCOL> <hex> T=<us> REPEATS=<n>` if one matches; `RFDECODE` re-checks the last capture without recapturing; `RFCODESEND <protocol> <hex> [T us] [repeats] [MHz]` transmits a 24-bit code straight away in the named protocol, no raw pulse list needed (defaults: `RF_PRINCETON_DEFAULT_PULSE_US`, `RF_PRINCETON_DEFAULT_REPEATS`; the protocol list is also echoed on a bad command). Anything none of these match — rolling codes (deliberately out of scope; this project does not attempt to defeat them), other bit encodings, longer frames — still works through the raw `RFCAP`/`RFPLAY`/`RFSEND` path.
+
+### RF Remote Logger
+
+`RFLOG ON` turns the CC1101 into a standing 433 MHz sniffer instead of a POCSAG receiver: it repeats short listen windows (`RF_LOG_WINDOW_MS`, default 400 ms), decodes each with the same protocol table as `RFCAP`, and keeps a flash-backed (NVS) table of the last `RF_LOG_COUNT` (default 16) *distinct* protocol+code pairs seen — survives reboot and power loss, and can be read back with `RFLOGREAD` whether or not a phone was connected when it was recorded. Seeing the same protocol+code again later does not add a duplicate row: it bumps that row's `COUNT` instead, so a remote that keeps getting pressed accumulates a count over time while a one-off decode (RF noise that happened to match a protocol's ratios once) stays at `COUNT=1` — `RFLOGREAD`'s count column is exactly the signal meant to separate the two; a real entry worth caring about is one with `COUNT` > 1 across more than one listen session, a low/"garbage" one is `COUNT=1`. A repeat within `RF_LOG_DEBOUNCE_MS` of the immediately preceding sighting (a button held down, or auto-repeat) only counts once, to limit flash writes. `RFLOG OFF` restores POCSAG reception. While it's on: paging reception is suspended, `RFCAP`/`RFPLAY`/`RFSEND`/`RFDECODE`/`RFCODESEND` are refused (same CC1101, one owner at a time), light sleep is blocked, and the UI/BLE command loop is sluggish, since each listen window blocks the main task for its full duration — this is a deliberate trade-off for a "basics" implementation, not a background service.
 
 Each decoded page is pushed to the phone as `RX <ric> F<function> <text>`. Commands are case-insensitive and need no line ending. `BLE_ALLOW_TX` and `BLE_ALLOW_CONFIG` can disable SEND or the config commands at build time.
 
@@ -137,6 +149,8 @@ All build-time settings are in `main/pager_config.h`, grouped into Radio, Transm
 - Battery: `BATTERY_MONITOR_ENABLE`, divider resistors, `BATTERY_EMPTY_MV/FULL_MV`, `BATTERY_READ_INTERVAL_MS`.
 - BLE: `BLE_ENABLE`, `BLE_DEFAULT_ENABLE`, `BLE_DEVICE_NAME`, `BLE_REQUIRE_PAIRING`, `BLE_FIXED_PASSKEY`, `BLE_BONDING`, `BLE_ALLOW_TX`, `BLE_ALLOW_CONFIG`, `BLE_ALLOW_RF_RAW`, `BLE_NOTIFY_RX`, `BLE_NOTIFY_ALL_RICS`, `BLE_ADV_INTERVAL_MS`, `BLE_PREFERRED_MTU`.
 - RF raw: `RF_RAW_ENABLE`, `RF_RAW_MAX_SAMPLES`, `RF_RAW_CAPTURE_DEFAULT_MS`, `RF_RAW_CAPTURE_MAX_MS`, `RF_RAW_SEND_MAX_PULSES`.
+- Fixed-code protocols: `RF_PRINCETON_ENABLE`, `RF_PRINCETON_TOLERANCE_PCT`, `RF_PRINCETON_DEFAULT_PULSE_US`, `RF_PRINCETON_DEFAULT_REPEATS`, `RF_PRINCETON_MAX_REPEATS`.
+- RF logger: `RF_LOG_ENABLE`, `RF_LOG_COUNT`, `RF_LOG_WINDOW_MS`, `RF_LOG_DEBOUNCE_MS`, `BLE_ALLOW_RF_LOG`.
 
 Settings stored in NVS and applied at boot (the macro is only the first-boot default): own RIC, frequency, filter mode, light sleep, BLE on/off.
 

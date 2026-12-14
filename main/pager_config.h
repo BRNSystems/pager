@@ -202,11 +202,11 @@
 /*
  * "Flipper-style" 433 MHz raw capture/replay, offloaded to the phone: the
  * firmware only records or replays pulse widths (microseconds, alternating
- * on/off) over BLE via pager_ook.c; it does not decode any protocol. RFCAP
- * captures, RFPLAY replays the last capture (no re-upload needed), RFSEND
- * replays a pulse list the phone sends. Builds on top of POCSAG_TX_ENABLE's
- * CC1101 wiring but needs no POCSAG TX; see BLE_ALLOW_RF_RAW to gate it
- * separately from SEND.
+ * on/off) over BLE via pager_ook.c; most protocols are left for the phone
+ * to decode. RFCAP captures, RFPLAY replays the last capture (no re-upload
+ * needed), RFSEND replays a pulse list the phone sends. Builds on top of
+ * POCSAG_TX_ENABLE's CC1101 wiring but needs no POCSAG TX; see
+ * BLE_ALLOW_RF_RAW to gate it separately from SEND.
  */
 #ifndef RF_RAW_ENABLE
 #define RF_RAW_ENABLE            1
@@ -225,6 +225,63 @@
 #endif
 #ifndef BLE_ALLOW_RF_RAW
 #define BLE_ALLOW_RF_RAW         1        /* allow RFCAP / RFPLAY / RFSEND */
+#endif
+
+/* A family of fixed-code (non-rolling) protocols decoded/encoded on-device
+ * (pager_rfcode.c): one short pulse T, a sync pair, then 24 data bits each
+ * an on/off pair whose ratio tells 0 from 1, sent several times back to
+ * back. This covers most cheap 433 MHz sockets, doorbells, PIRs and
+ * garage/barrier remotes. "Princeton" (PT2262/EV1527) is the one widely
+ * documented, named member; the handful of sibling ratio variants in
+ * pager_rfcode.c are generic best-effort matches, not a promise of exact
+ * compatibility with a specific chip. Rolling-code remotes (most car keys,
+ * many newer garage openers) are out of scope on purpose. RFCAP auto-
+ * decodes whatever protocol matches; RFDECODE re-checks the last capture;
+ * RFCODESEND transmits a 24-bit code directly, no raw pulse list needed.
+ * Anything none of these match still works via raw RFCAP/RFPLAY/RFSEND.
+ */
+#ifndef RF_PRINCETON_ENABLE
+#define RF_PRINCETON_ENABLE          1
+#endif
+#ifndef RF_PRINCETON_TOLERANCE_PCT
+#define RF_PRINCETON_TOLERANCE_PCT   45U  /* +/- slop allowed vs. the ideal T/3T pulse */
+#endif
+#ifndef RF_PRINCETON_DEFAULT_PULSE_US
+#define RF_PRINCETON_DEFAULT_PULSE_US 350U
+#endif
+#ifndef RF_PRINCETON_DEFAULT_REPEATS
+#define RF_PRINCETON_DEFAULT_REPEATS  4U
+#endif
+#ifndef RF_PRINCETON_MAX_REPEATS
+#define RF_PRINCETON_MAX_REPEATS     10U  /* bounds the RFCODESEND encode buffer */
+#endif
+
+/* --------------------- RF remote logger (flash) ----------------------- */
+/*
+ * Background sniffer for the fixed-code protocols above: while RFLOG is ON
+ * it repeats short listen windows (RF_LOG_WINDOW_MS each) instead of
+ * POCSAG reception, decodes whatever it hears, and keeps the last
+ * RF_LOG_COUNT distinct sightings in flash (NVS) -- read back any time,
+ * connected or not, with RFLOGREAD. A repeat of the same code within
+ * RF_LOG_DEBOUNCE_MS (a button held down, or auto-repeat) is not re-logged,
+ * to limit flash writes. The UI and BLE command loop are sluggish for as
+ * long as the logger runs, since each window blocks the main task; turn it
+ * back off (RFLOG OFF) when done listening.
+ */
+#ifndef RF_LOG_ENABLE
+#define RF_LOG_ENABLE            1
+#endif
+#ifndef RF_LOG_COUNT
+#define RF_LOG_COUNT             16U
+#endif
+#ifndef RF_LOG_WINDOW_MS
+#define RF_LOG_WINDOW_MS         400U
+#endif
+#ifndef RF_LOG_DEBOUNCE_MS
+#define RF_LOG_DEBOUNCE_MS       1500U
+#endif
+#ifndef BLE_ALLOW_RF_LOG
+#define BLE_ALLOW_RF_LOG         1        /* allow RFLOG / RFLOGREAD / RFLOGCLEAR */
 #endif
 
 /* ----------------------------- Receiver ------------------------------ */

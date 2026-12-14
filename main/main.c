@@ -44,6 +44,7 @@
 #include "pager_config.h"
 #include "pager_ook.h"
 #include "pager_presets.h"
+#include "pager_rfcode.h"
 #include "pager_tx.h"
 #include "pocsag_bch.h"
 
@@ -482,6 +483,9 @@ static unsigned history_cursor;
 static bool monitor_mode = MONITOR_MODE_DEFAULT;
 static bool ble_enabled = BLE_DEFAULT_ENABLE;
 static uint32_t ble_shown_passkey;
+#if RF_RAW_ENABLE && RF_LOG_ENABLE
+static bool rf_log_active; /* blocks light sleep; see ui_allows_light_sleep() */
+#endif
 static unsigned ui_screen;
 static unsigned menu_cursor;
 static bool live_page;
@@ -1747,6 +1751,9 @@ static bool ui_allows_light_sleep(TickType_t now)
 {
     if (oled_is_on || rx_flash_toggles || hold_cue_visible ||
         pager_ble_connected() ||
+#if RF_RAW_ENABLE && RF_LOG_ENABLE
+        rf_log_active ||
+#endif
         message_active || batch_locked ||
         (int32_t)(now - page_alert_until) < 0 ||
         now - ui_last_activity < pdMS_TO_TICKS(OLED_IDLE_OFF_MS))
@@ -1971,6 +1978,174 @@ static bool parse_width_csv(char *csv, uint16_t *out, size_t max, size_t *out_co
     *out_count = count;
     return count > 0U;
 }
+
+#if RF_PRINCETON_ENABLE
+/* Try to decode the stored capture as any known fixed-code protocol and
+ * report it; returns false (silently) if nothing matched. */
+static bool rf_raw_report_decode(void)
+{
+    pager_rfcode_match_t m;
+    if (!pager_rfcode_decode(rf_raw_widths, rf_raw_count, &m))
+        return false;
+    pager_ble_printf("%s %06lX T=%lu REPEATS=%u\n", m.name, (unsigned long)m.code,
+                     (unsigned long)m.pulse_us, m.repeats);
+    return true;
+}
+
+static bool parse_hex_u32(const char *text, uint32_t max, uint32_t *out)
+{
+    char *end;
+    if (!text || !*text)
+        return false;
+    if (text[0] == '0' && (text[1] == 'x' || text[1] == 'X'))
+        text += 2;
+    unsigned long long v = strtoull(text, &end, 16);
+    if (*end || v > max)
+        return false;
+    *out = (uint32_t)v;
+    return true;
+}
+#endif /* RF_PRINCETON_ENABLE */
+
+/* ------------------------- RF remote logger (flash) --------------------- */
+#if RF_LOG_ENABLE
+typedef struct {
+    char protocol[PAGER_RFCODE_NAME_LEN];
+    uint32_t code;
+    uint32_t pulse_us;
+    uint32_t freq_hz;
+    uint32_t seq;   /* sequence number as of the most recent sighting */
+    uint32_t count; /* times this exact protocol+code has been seen; a real
+                     * remote pressed again later bumps this, so a one-off
+                     * decode noise can be told apart (stays at 1) from the
+                     * genuine codes RFLOGREAD is meant to surface. */
+} rf_log_entry_t;
+
+#define RF_LOG_STORAGE_VERSION 2U
+#define RF_LOG_NVS_KEY "rf_log"
+
+typedef struct {
+    uint32_t version;
+    uint32_t count;
+    uint32_t head;
+    uint32_t next_seq;
+    rf_log_entry_t entries[RF_LOG_COUNT];
+} rf_log_storage_t;
+
+static rf_log_entry_t rf_log[RF_LOG_COUNT];
+static unsigned rf_log_count, rf_log_head;
+static uint32_t rf_log_next_seq = 1U;
+static char rf_log_last_protocol[PAGER_RFCODE_NAME_LEN];
+static uint32_t rf_log_last_code;
+static TickType_t rf_log_last_seen;
+
+static void rf_log_save(void)
+{
+    if (!history_nvs_ready)
+        return;
+    rf_log_storage_t storage = {
+        .version = RF_LOG_STORAGE_VERSION,
+        .count = rf_log_count,
+        .head = rf_log_head,
+        .next_seq = rf_log_next_seq,
+    };
+    memcpy(storage.entries, rf_log, sizeof(rf_log));
+    esp_err_t err = nvs_set_blob(history_nvs, RF_LOG_NVS_KEY, &storage, sizeof(storage));
+    if (err == ESP_OK)
+        err = nvs_commit(history_nvs);
+    if (err != ESP_OK)
+        ESP_LOGE(TAG, "Could not save RF log: %s", esp_err_to_name(err));
+}
+
+static void rf_log_load(void)
+{
+    rf_log_storage_t storage;
+    size_t size = sizeof(storage);
+    if (!history_nvs_ready ||
+        nvs_get_blob(history_nvs, RF_LOG_NVS_KEY, &storage, &size) != ESP_OK ||
+        size != sizeof(storage) || storage.version != RF_LOG_STORAGE_VERSION ||
+        storage.count > RF_LOG_COUNT || storage.head >= RF_LOG_COUNT)
+        return;
+    memcpy(rf_log, storage.entries, sizeof(rf_log));
+    rf_log_count = storage.count;
+    rf_log_head = storage.head;
+    rf_log_next_seq = storage.next_seq ? storage.next_seq : 1U;
+    for (unsigned i = 0; i < RF_LOG_COUNT; i++)
+        rf_log[i].protocol[PAGER_RFCODE_NAME_LEN - 1U] = '\0';
+}
+
+/* Oldest-first ring, same shape as the message history above. */
+static rf_log_entry_t *rf_log_at_age(unsigned age)
+{
+    if (age >= rf_log_count)
+        return NULL;
+    unsigned index = (rf_log_head + RF_LOG_COUNT - 1U - age) % RF_LOG_COUNT;
+    return &rf_log[index];
+}
+
+/* Find an existing entry for this exact protocol+code, anywhere in the
+ * ring (not just the most recent one), so repeats of the same remote over
+ * time accumulate a count instead of filling the ring with duplicates. */
+static rf_log_entry_t *rf_log_find(const char *protocol, uint32_t code)
+{
+    for (unsigned age = 0; age < rf_log_count; age++) {
+        rf_log_entry_t *e = rf_log_at_age(age);
+        if (e && e->code == code && !strcmp(e->protocol, protocol))
+            return e;
+    }
+    return NULL;
+}
+
+static void rf_log_add(const char *protocol, uint32_t code, uint32_t pulse_us,
+                       uint32_t freq_hz)
+{
+    rf_log_entry_t *e = rf_log_find(protocol, code);
+    bool is_new = (e == NULL);
+    if (!e) {
+        e = &rf_log[rf_log_head];
+        strlcpy(e->protocol, protocol, sizeof(e->protocol));
+        e->count = 0;
+        rf_log_head = (rf_log_head + 1U) % RF_LOG_COUNT;
+        if (rf_log_count < RF_LOG_COUNT)
+            rf_log_count++;
+    }
+    e->code = code;
+    e->pulse_us = pulse_us;
+    e->freq_hz = freq_hz;
+    e->seq = rf_log_next_seq++;
+    e->count++;
+    rf_log_save();
+    ESP_LOGI(TAG, "RF log: %s %06lX T=%luus %lu.%03luMHz count=%lu%s", protocol,
+             (unsigned long)code, (unsigned long)pulse_us,
+             (unsigned long)(freq_hz / 1000000UL),
+             (unsigned long)((freq_hz / 1000UL) % 1000UL),
+             (unsigned long)e->count, is_new ? " (new)" : "");
+}
+
+/* One short listen window; called repeatedly from the main loop while the
+ * logger is on. Each call blocks for RF_LOG_WINDOW_MS, same as a manual
+ * RFCAP, so the UI/BLE command loop is sluggish for as long as the logger
+ * runs -- turn it back off (RFLOG OFF) when done listening. */
+static void rf_log_poll(void)
+{
+    size_t count = 0;
+    esp_err_t err = pager_ook_capture(cc_dev, PIN_CC1101_GDO0, 0, RF_LOG_WINDOW_MS,
+                                      rf_raw_widths, RF_RAW_MAX_SAMPLES, &count);
+    if (err != ESP_OK || count == 0U)
+        return;
+    pager_rfcode_match_t m;
+    if (!pager_rfcode_decode(rf_raw_widths, count, &m))
+        return;
+    TickType_t now = xTaskGetTickCount();
+    if (!strcmp(m.name, rf_log_last_protocol) && m.code == rf_log_last_code &&
+        now - rf_log_last_seen < pdMS_TO_TICKS(RF_LOG_DEBOUNCE_MS))
+        return; /* same button still held / auto-repeating; don't wear the flash */
+    strlcpy(rf_log_last_protocol, m.name, sizeof(rf_log_last_protocol));
+    rf_log_last_code = m.code;
+    rf_log_last_seen = now;
+    rf_log_add(m.name, m.code, m.pulse_us, radio_frequency_hz);
+}
+#endif /* RF_LOG_ENABLE */
 #endif /* RF_RAW_ENABLE */
 
 /* ---------------------------- BLE commands ---------------------------- */
@@ -2068,6 +2243,12 @@ static void ble_handle_command(char *line)
                        "FREQ <MHz> | MYRIC <ric> | FILTER ALL|MY | CLEAR\n"
 #if RF_RAW_ENABLE && BLE_ALLOW_RF_RAW
                        "RFCAP [ms] [MHz] | RFPLAY [MHz] | RFSEND <MHz> <w,w,...>\n"
+#if RF_PRINCETON_ENABLE
+                       "RFDECODE | RFCODESEND <protocol> <hex> [T us] [repeats] [MHz]\n"
+#endif
+#if RF_LOG_ENABLE && BLE_ALLOW_RF_LOG
+                       "RFLOG ON|OFF|STATUS | RFLOGREAD [n] | RFLOGCLEAR\n"
+#endif
 #endif
                        );
     } else if (!strcmp(line, "STATUS")) {
@@ -2144,6 +2325,12 @@ static void ble_handle_command(char *line)
 #endif /* BLE_ALLOW_CONFIG */
 #if RF_RAW_ENABLE && BLE_ALLOW_RF_RAW
     } else if (!strcmp(line, "RFCAP")) {
+#if RF_LOG_ENABLE
+        if (rf_log_active) {
+            pager_ble_send("ERR LOGGER IS RUNNING, RFLOG OFF FIRST\n");
+            return;
+        }
+#endif
         char *freq_arg = args ? strchr(args, ' ') : NULL;
         if (freq_arg)
             *freq_arg++ = '\0';
@@ -2173,8 +2360,17 @@ static void ble_handle_command(char *line)
             pager_ble_printf("RFCAP %u %lu\n", (unsigned)rf_raw_count,
                              (unsigned long)rf_raw_freq_hz);
             ble_send_widths("RFD", rf_raw_widths, rf_raw_count);
+#if RF_PRINCETON_ENABLE
+            rf_raw_report_decode();
+#endif
         }
     } else if (!strcmp(line, "RFPLAY")) {
+#if RF_LOG_ENABLE
+        if (rf_log_active) {
+            pager_ble_send("ERR LOGGER IS RUNNING, RFLOG OFF FIRST\n");
+            return;
+        }
+#endif
         uint32_t freq_hz = 0;
         if (args && *args && !parse_frequency(args, &freq_hz)) {
             pager_ble_send("ERR BAD FREQUENCY\n");
@@ -2192,6 +2388,12 @@ static void ble_handle_command(char *line)
         rf_raw_end();
         pager_ble_send(err == ESP_OK ? "OK PLAYED\n" : "ERR PLAY FAILED\n");
     } else if (!strcmp(line, "RFSEND")) {
+#if RF_LOG_ENABLE
+        if (rf_log_active) {
+            pager_ble_send("ERR LOGGER IS RUNNING, RFLOG OFF FIRST\n");
+            return;
+        }
+#endif
         char *csv = args ? strchr(args, ' ') : NULL;
         uint32_t freq_hz;
         if (csv)
@@ -2210,6 +2412,122 @@ static void ble_handle_command(char *line)
                                            widths, count);
         rf_raw_end();
         pager_ble_send(err == ESP_OK ? "OK SENT\n" : "ERR SEND FAILED\n");
+#if RF_PRINCETON_ENABLE
+    } else if (!strcmp(line, "RFDECODE")) {
+#if RF_LOG_ENABLE
+        if (rf_log_active) {
+            pager_ble_send("ERR LOGGER IS RUNNING, RFLOG OFF FIRST\n");
+            return;
+        }
+#endif
+        if (!rf_raw_count) {
+            pager_ble_send("ERR NO CAPTURE YET\n");
+        } else if (!rf_raw_report_decode()) {
+            pager_ble_send("ERR NO MATCH\n");
+        }
+    } else if (!strcmp(line, "RFCODESEND")) {
+#if RF_LOG_ENABLE
+        if (rf_log_active) {
+            pager_ble_send("ERR LOGGER IS RUNNING, RFLOG OFF FIRST\n");
+            return;
+        }
+#endif
+        char *proto = args ? strchr(args, ' ') : NULL;
+        if (proto)
+            *proto++ = '\0';
+        char *rest = proto ? strchr(proto, ' ') : NULL;
+        if (rest)
+            *rest++ = '\0';
+        uint32_t code;
+        if (!args || !*args || !proto || !*proto || !parse_hex_u32(proto, 0xFFFFFFU, &code)) {
+            pager_ble_printf("ERR USAGE: RFCODESEND <protocol> <hex> [T us] [repeats] [MHz]\n"
+                             "PROTOCOLS: %s\n", pager_rfcode_protocol_names());
+            return;
+        }
+        const char *protocol_name = args;
+        uint32_t pulse_us = RF_PRINCETON_DEFAULT_PULSE_US;
+        uint32_t repeats = RF_PRINCETON_DEFAULT_REPEATS;
+        uint32_t freq_hz = 0;
+        char *tok = rest;
+        for (int field = 0; tok && *tok; field++) {
+            char *next = strchr(tok, ' ');
+            if (next)
+                *next++ = '\0';
+            bool ok = (field == 0) ? parse_u32(tok, 0xFFFFU, &pulse_us) :
+                      (field == 1) ? parse_u32(tok, RF_PRINCETON_MAX_REPEATS, &repeats) :
+                      (field == 2) ? parse_frequency(tok, &freq_hz) : false;
+            if (!ok || field > 2) {
+                pager_ble_send("ERR USAGE: RFCODESEND <protocol> <hex> [T us] [repeats] [MHz]\n");
+                return;
+            }
+            tok = next;
+        }
+        if (!pulse_us)
+            pulse_us = RF_PRINCETON_DEFAULT_PULSE_US;
+        if (!repeats)
+            repeats = RF_PRINCETON_DEFAULT_REPEATS;
+        static uint16_t code_widths[RF_PRINCETON_MAX_REPEATS * 50U];
+        size_t count = pager_rfcode_encode(protocol_name, code, pulse_us, repeats,
+                                           code_widths,
+                                           sizeof(code_widths) /
+                                           sizeof(code_widths[0]));
+        if (!count) {
+            pager_ble_printf("ERR UNKNOWN PROTOCOL OR ENCODE FAILED. PROTOCOLS: %s\n",
+                             pager_rfcode_protocol_names());
+            return;
+        }
+        pager_ble_send("SENDING\n");
+        rf_raw_begin();
+        esp_err_t err = pager_ook_transmit(cc_dev, PIN_CC1101_GDO0, freq_hz,
+                                           code_widths, count);
+        rf_raw_end();
+        pager_ble_send(err == ESP_OK ? "OK SENT\n" : "ERR SEND FAILED\n");
+#endif /* RF_PRINCETON_ENABLE */
+#if RF_LOG_ENABLE && BLE_ALLOW_RF_LOG
+    } else if (!strcmp(line, "RFLOG")) {
+        if (args && !strcasecmp(args, "ON")) {
+            if (!rf_log_active) {
+                rf_raw_begin();
+                rf_log_active = true;
+                rf_log_last_protocol[0] = '\0';
+            }
+            pager_ble_send("OK LOGGER ON\n");
+        } else if (args && !strcasecmp(args, "OFF")) {
+            if (rf_log_active) {
+                rf_log_active = false;
+                rf_raw_end();
+            }
+            pager_ble_send("OK LOGGER OFF\n");
+        } else {
+            pager_ble_printf("LOGGER %s, %u STORED\n", rf_log_active ? "ON" : "OFF",
+                             rf_log_count);
+        }
+    } else if (!strcmp(line, "RFLOGREAD")) {
+        uint32_t n = RF_LOG_COUNT;
+        if (args && *args && !parse_u32(args, RF_LOG_COUNT, &n)) {
+            pager_ble_send("ERR USAGE: RFLOGREAD [n]\n");
+            return;
+        }
+        if (n > rf_log_count)
+            n = rf_log_count;
+        if (!n)
+            pager_ble_send("EMPTY\n");
+        for (uint32_t age = 0; age < n; age++) {
+            rf_log_entry_t *e = rf_log_at_age(age);
+            if (e)
+                pager_ble_printf("LOG#%lu %s %06lX T=%lu %lu.%03luMHZ COUNT=%lu\n",
+                                 (unsigned long)e->seq, e->protocol,
+                                 (unsigned long)e->code, (unsigned long)e->pulse_us,
+                                 (unsigned long)(e->freq_hz / 1000000UL),
+                                 (unsigned long)((e->freq_hz / 1000UL) % 1000UL),
+                                 (unsigned long)e->count);
+        }
+    } else if (!strcmp(line, "RFLOGCLEAR")) {
+        rf_log_count = 0;
+        rf_log_head = 0;
+        rf_log_save();
+        pager_ble_send("OK LOG CLEARED\n");
+#endif /* RF_LOG_ENABLE && BLE_ALLOW_RF_LOG */
 #endif /* RF_RAW_ENABLE && BLE_ALLOW_RF_RAW */
     } else {
         pager_ble_send("ERR UNKNOWN COMMAND, TRY HELP\n");
@@ -2241,6 +2559,9 @@ void app_main(void)
 {
     ESP_LOGI(TAG, "ESP32-H2 POCSAG pager receiver");
     history_storage_init();
+#if RF_RAW_ENABLE && RF_LOG_ENABLE
+    rf_log_load();
+#endif
 
     gpio_config_t gdo_cfg = {
         .pin_bit_mask = 1ULL << PIN_CC1101_GDO0,
@@ -2295,6 +2616,10 @@ void app_main(void)
         }
 
         ble_service();
+#if RF_RAW_ENABLE && RF_LOG_ENABLE
+        if (rf_log_active)
+            rf_log_poll();
+#endif
         ui_poll_button();
         ui_update_alert();
         ui_update_display_flash();

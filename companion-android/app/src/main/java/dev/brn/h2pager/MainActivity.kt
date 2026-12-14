@@ -44,6 +44,7 @@ class MainActivity : AppCompatActivity() {
     private lateinit var ricField: EditText
     private lateinit var msgField: EditText
     private lateinit var freqField: EditText
+    private lateinit var codeField: EditText
     private lateinit var actionButtons: MutableList<Button>
 
     private var scanner: BluetoothLeScanner? = null
@@ -153,6 +154,33 @@ class MainActivity : AppCompatActivity() {
         rfRow.addView(rfCapBtn, weighted(1f))
         rfRow.addView(rfPlayBtn, weighted(1f))
 
+        // Princeton (PT2262-family) fixed-code helper: RFCAP auto-decodes on the
+        // device and reports a "PRINCETON <hex> T=<us> REPEATS=<n>" line (see
+        // onNotification below), which prefills codeField for a one-tap resend.
+        codeField = fieldInput("Princeton code (hex)", InputType.TYPE_CLASS_TEXT)
+        val codeRow = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL }
+        val resendBtn = actionButton("Resend code", "").apply {
+            setOnClickListener {
+                val code = codeField.text.toString().trim()
+                if (code.isNotEmpty()) send("RFCODESEND $lastProtocol $code") else log("Need a hex code")
+            }
+        }
+        codeRow.addView(codeField, weighted(2f))
+        codeRow.addView(resendBtn, weighted(1f))
+
+        // On-device flash log of every fixed-code frame seen while "listening"
+        // (RFLOG, see main.c) -- a lightweight background sniffer, independent
+        // of RFCAP/RFPLAY above.
+        val logRow = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL }
+        val logStartBtn = actionButton("Logger: start", "RFLOG ON")
+        val logStopBtn = actionButton("Logger: stop", "RFLOG OFF")
+        val logReadBtn = actionButton("Logger: read", "RFLOGREAD")
+        val logClearBtn = actionButton("Logger: clear", "RFLOGCLEAR")
+        logRow.addView(logStartBtn, weighted(1f))
+        logRow.addView(logStopBtn, weighted(1f))
+        logRow.addView(logReadBtn, weighted(1f))
+        logRow.addView(logClearBtn, weighted(1f))
+
         fun flow(vararg views: android.view.View): LinearLayout {
             val l = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL }
             views.forEach { l.addView(it, weighted(1f)) }
@@ -171,6 +199,8 @@ class MainActivity : AppCompatActivity() {
         root.addView(flow(statusBtn, histBtn, ricsBtn))
         root.addView(flow(myRicBtn, filterAllBtn, filterMyBtn, clearBtn))
         root.addView(rfRow)
+        root.addView(codeRow)
+        root.addView(logRow)
 
         setContentView(ScrollView(this).apply { addView(root) })
 
@@ -203,7 +233,16 @@ class MainActivity : AppCompatActivity() {
 
     // ------------------------------------------------------------ Logging
 
+    // Matches a decoded fixed-code line from the firmware, e.g.
+    // "PRINCETON A1B2C3 T=350 REPEATS=4" -- see main/pager_rfcode.c.
+    private val decodeLineRegex = Regex("""^([A-Z0-9-]+) ([0-9A-Fa-f]+) T=(\d+) REPEATS=(\d+)$""")
+    private var lastProtocol: String = "PRINCETON"
+
     private fun log(line: String) {
+        decodeLineRegex.matchEntire(line)?.let { m ->
+            lastProtocol = m.groupValues[1]
+            runOnUiThread { codeField.setText(m.groupValues[2]) }
+        }
         runOnUiThread {
             logView.append(line + "\n")
             logScroll.post { logScroll.fullScroll(ScrollView.FOCUS_DOWN) }
