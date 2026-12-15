@@ -122,9 +122,13 @@
 #endif
 
 /* ------------------------------ Battery ------------------------------ */
-/* Enable only with a battery divider wired BAT+ -> GPIO2 -> GND. */
+/* Needs a battery divider wired BAT+ -> GPIO2 -> GND to read anything
+ * meaningful; enabled by default here regardless -- without that divider
+ * wired, the ADC just reads whatever GPIO2 is floating/pulled to, so the
+ * reported percentage is meaningless but harmless. Set back to 0 if no
+ * divider is wired and the bogus reading is distracting. */
 #ifndef BATTERY_MONITOR_ENABLE
-#define BATTERY_MONITOR_ENABLE 0
+#define BATTERY_MONITOR_ENABLE 1
 #endif
 #ifndef BATTERY_DIVIDER_TOP_OHMS
 #define BATTERY_DIVIDER_TOP_OHMS    100000U
@@ -158,7 +162,7 @@
 #define BLE_ENABLE          1
 #endif
 #ifndef BLE_DEFAULT_ENABLE
-#define BLE_DEFAULT_ENABLE  0             /* [NVS] */
+#define BLE_DEFAULT_ENABLE  1             /* [NVS] */
 #endif
 #ifndef BLE_DEVICE_NAME
 #define BLE_DEVICE_NAME     "H2 Pager"
@@ -439,7 +443,7 @@
 #define BUZZER_CHIRP_STEP_MS     90U
 #endif
 #ifndef BUZZER_BUTTON_FEEDBACK_ENABLE
-#define BUZZER_BUTTON_FEEDBACK_ENABLE 0   /* off by default: can get annoying */
+#define BUZZER_BUTTON_FEEDBACK_ENABLE 1   /* a short click per button press */
 #endif
 #ifndef BLE_ALLOW_BUZZER
 #define BLE_ALLOW_BUZZER         1        /* allow BUZZER TEST/BEEP/OFF */
@@ -464,12 +468,15 @@
  * transmitter you own, where you are legally allowed to transmit; it is
  * not a substitute for understanding those rules, and it must never be
  * aimed at interfering with anyone else's equipment or communications.
- * Off by default; turning it on is an explicit acknowledgment that you,
- * the operator of this hardware, are solely responsible for how and
- * where you use it.
+ * Built in by default at this project owner's explicit request; the
+ * runtime safety rails above (CONFIRM token, hard-capped duration,
+ * cooldown, disclaimer every run) are unconditional and stay in effect
+ * regardless of this build flag. Building it OUT entirely is still the
+ * safer choice for anyone redistributing this firmware to someone else's
+ * hardware, where that acknowledgment of responsibility can't be assumed.
  */
 #ifndef RF_TESTSIG_ENABLE
-#define RF_TESTSIG_ENABLE        0
+#define RF_TESTSIG_ENABLE        1
 #endif
 #ifndef RF_TESTSIG_MAX_S
 #define RF_TESTSIG_MAX_S         5U        /* hard cap per burst */
@@ -507,6 +514,11 @@
 #ifndef RFCAT_ENABLE
 #define RFCAT_ENABLE             1
 #endif
+/* Left OFF at first boot (unlike the other defaults here): the bridge
+ * itself (RFCAT_ENABLE) is built in by default, but tools/rfcat_serial_shim.py
+ * already sends "RFCAT ON" itself when it connects, so defaulting this to
+ * 1 too would just turn the console's logging down from the moment the
+ * device boots, before any shim or BLE client ever asks for it. */
 #ifndef RFCAT_DEFAULT_ENABLE
 #define RFCAT_DEFAULT_ENABLE     0        /* [NVS] */
 #endif

@@ -1321,6 +1321,9 @@ static void ui_poll_button(void)
         if (level == 0 && !button->down) {
             button->down = true;
             button->pressed_at = now;
+#if BUZZER_ENABLE && BUZZER_BUTTON_FEEDBACK_ENABLE
+            pager_buzzer_beep(BUZZER_FREQ_HZ, 15U);
+#endif
         } else if (level != 0 && button->down) {
             button->down = false;
             if (hold_cue_visible && hold_cue_button == i) {

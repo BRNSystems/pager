@@ -212,7 +212,7 @@ BLE is **off at first boot** (`BLE_DEFAULT_ENABLE 0`). Turn it on from the menu 
 | `RFBRUTE START <proto> <bits> [start] [end] [T us] [delay_ms] [MHz] \| DEBRUIJN <proto> <bits> [T us] [MHz] \| STOP \| STATUS` | Fixed-code keyspace bruteforce (`main/pager_brute.c`); `DEBRUIJN` is the one-shot, far-fewer-transmissions mode |
 | `RFCAT ON\|OFF\|STATUS` | rfcat-compatible bridge over the USB console link (`main/pager_rfcat.c`) |
 | `BUZZER TEST \| BEEP <freq_hz> [ms] \| OFF` | Piezo buzzer on GPIO22 (`main/pager_buzzer.c`) |
-| `RFTESTSIG <CW\|CHIRP\|NOISE> <secs> CONFIRM [MHz]` | SDR test waveforms — not for jamming, off by default (`RF_TESTSIG_ENABLE=0`), see below |
+| `RFTESTSIG <CW\|CHIRP\|NOISE> <secs> CONFIRM [MHz]` | SDR test waveforms — not for jamming, see below |
 
 ### RF Raw Capture/Replay
 
@@ -329,13 +329,16 @@ in this firmware. It exists for checking *your own* SDR/receiver's
 AGC/waterfall/demodulator against signal shapes commonly associated with
 RF jamming, not for jamming anything. It:
 
-- is **compiled out by default** (`RF_TESTSIG_ENABLE=0`) — building it in
-  at all is an explicit, build-time opt-in;
+- is built in by default (`RF_TESTSIG_ENABLE=1`), at this project owner's
+  explicit request for their own hardware — set it back to 0 to compile it
+  out entirely, which is the safer choice for anyone redistributing this
+  firmware to someone else's hardware, where that acknowledgment of
+  responsibility can't be assumed;
 - refuses to run without the literal `CONFIRM` token, and prints a
-  disclaimer every time it does run;
+  disclaimer every time it does run, regardless of the build flag above;
 - hard-caps duration at `RF_TESTSIG_MAX_S` (default 5 s) no matter what is
   requested, and enforces a cooldown (`RF_TESTSIG_COOLDOWN_MS`, default
-  10 s) between bursts.
+  10 s) between bursts — also regardless of the build flag.
 
 Transmitting RF energy — at any power, on any pattern — is governed by
 your local spectrum/telecom regulator (e.g. FCC Part 15 in the US)
@@ -343,8 +346,8 @@ wherever this hardware is operated. That is the operator's responsibility
 to know and follow, on hardware the operator owns and is legally allowed
 to transmit on; it is not something this firmware enforces or can enforce,
 and it must never be pointed at interfering with anyone else's equipment
-or communications. Turning `RF_TESTSIG_ENABLE` on is an acknowledgment of
-that, not a safety feature in itself.
+or communications. Building this in is an acknowledgment of that, not a
+safety feature in itself.
 
 ### rfcat-compatible bridge
 
@@ -402,9 +405,9 @@ All build-time settings are in `main/pager_config.h`, grouped into Radio, Transm
 - RF logger: `RF_LOG_ENABLE`, `RF_LOG_COUNT`, `RF_LOG_WINDOW_MS`, `RF_LOG_DEBOUNCE_MS`, `BLE_ALLOW_RF_LOG`.
 - Generic packet mode / register access: `RF_PKT_ENABLE`, `BLE_ALLOW_RF_PKT`.
 - Fixed-code bruteforce: `RF_BRUTE_ENABLE`, `RF_BRUTE_MAX_BITS`, `RF_BRUTE_DEFAULT_DELAY_MS`, `RF_BRUTE_DEBRUIJN_MAX_BITS`, `BLE_ALLOW_RF_BRUTE`.
-- rfcat bridge: `RFCAT_ENABLE`, `RFCAT_DEFAULT_ENABLE`, `RFCAT_LOG_LEVEL`, `BLE_ALLOW_RFCAT`.
-- Buzzer: `BUZZER_ENABLE`, `BUZZER_FREQ_HZ`, `BUZZER_MAX_MS`, `BUZZER_ALERT_FREQ_HZ`/`BUZZER_ALERT_MS`, `BUZZER_CHIRP_FREQ1_HZ`/`FREQ2_HZ`/`STEP_MS`, `BUZZER_BUTTON_FEEDBACK_ENABLE` (off by default), `BLE_ALLOW_BUZZER`.
-- RF test-signal generator (off by default): `RF_TESTSIG_ENABLE`, `RF_TESTSIG_MAX_S`, `RF_TESTSIG_COOLDOWN_MS`, `RF_TESTSIG_CHIRP_SPAN_HZ`/`CHIRP_STEPS`, `BLE_ALLOW_RF_TESTSIG`.
+- rfcat bridge: `RFCAT_ENABLE`, `RFCAT_DEFAULT_ENABLE` (left 0 — `tools/rfcat_serial_shim.py` already sends `RFCAT ON` itself on connect, so defaulting this on too would just silence the console from first boot for no one), `RFCAT_LOG_LEVEL`, `BLE_ALLOW_RFCAT`.
+- Buzzer: `BUZZER_ENABLE`, `BUZZER_FREQ_HZ`, `BUZZER_MAX_MS`, `BUZZER_ALERT_FREQ_HZ`/`BUZZER_ALERT_MS`, `BUZZER_CHIRP_FREQ1_HZ`/`FREQ2_HZ`/`STEP_MS`, `BUZZER_BUTTON_FEEDBACK_ENABLE` (a short click per button press), `BLE_ALLOW_BUZZER`.
+- RF test-signal generator: `RF_TESTSIG_ENABLE`, `RF_TESTSIG_MAX_S`, `RF_TESTSIG_COOLDOWN_MS`, `RF_TESTSIG_CHIRP_SPAN_HZ`/`CHIRP_STEPS`, `BLE_ALLOW_RF_TESTSIG`. All of this project's feature-inclusion flags default to 1 (everything built in); see the RF test-signal generator section above before leaving `RF_TESTSIG_ENABLE=1` on firmware going onto hardware you don't personally own and operate.
 
 Settings stored in NVS and applied at boot (the macro is only the first-boot default): own RIC, frequency, filter mode, light sleep, BLE on/off.
 
