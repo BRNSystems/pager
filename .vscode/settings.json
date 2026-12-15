@@ -23,7 +23,7 @@
     "board/esp32h2-builtin.cfg"
   ],
   "idf.port": "/dev/ttyACM0",
-  "idf.currentSetup": "/home/bruno/.espressif/v6.0/esp-idf",
+  "idf.currentSetup": "/home/bruno/.espressif/v6.0.2/esp-idf",
   "idf.customExtraVars": {
     "IDF_TARGET": "esp32h2"
   },

@@ -45,7 +45,7 @@ static esp_err_t pa_table_write(spi_device_handle_t radio, uint8_t off, uint8_t 
 }
 
 typedef struct {
-    uint8_t freq2, freq1, freq0, mdmcfg2;
+    uint8_t freq2, freq1, freq0, mdmcfg2, mdmcfg4, agcctrl2;
 } cc_saved_regs_t;
 
 static esp_err_t save_regs(spi_device_handle_t radio, cc_saved_regs_t *saved)
@@ -54,6 +54,8 @@ static esp_err_t save_regs(spi_device_handle_t radio, cc_saved_regs_t *saved)
     if (err == ESP_OK) err = spi_read(radio, 0x0E, &saved->freq1);
     if (err == ESP_OK) err = spi_read(radio, 0x0F, &saved->freq0);
     if (err == ESP_OK) err = spi_read(radio, 0x12, &saved->mdmcfg2);
+    if (err == ESP_OK) err = spi_read(radio, 0x10, &saved->mdmcfg4);
+    if (err == ESP_OK) err = spi_read(radio, 0x1B, &saved->agcctrl2);
     return err;
 }
 
@@ -73,7 +75,9 @@ static void restore_rx(spi_device_handle_t radio, gpio_num_t data_gpio,
 {
     gpio_set_direction(data_gpio, GPIO_MODE_INPUT);
     spi_strobe(radio, 0x36);  /* SIDLE */
+    spi_write(radio, 0x10, saved->mdmcfg4);  /* restore BW + data-rate exponent */
     spi_write(radio, 0x12, saved->mdmcfg2);
+    spi_write(radio, 0x1B, saved->agcctrl2);  /* restore AGC */
     spi_write(radio, 0x0D, saved->freq2);
     spi_write(radio, 0x0E, saved->freq1);
     spi_write(radio, 0x0F, saved->freq0);
@@ -82,6 +86,16 @@ static void restore_rx(spi_device_handle_t radio, gpio_num_t data_gpio,
     vTaskDelay(pdMS_TO_TICKS(5));
     spi_strobe(radio, 0x3A);  /* SFRX */
     spi_strobe(radio, 0x34);  /* SRX */
+}
+
+/* Apply OOK-optimised CC1101 settings: Flipper OOK650 BW, max AGC sensitivity. */
+static void apply_ook_settings(spi_device_handle_t radio)
+{
+    spi_write(radio, 0x10, 0x17);  /* MDMCFG4: 650 kHz BW (Flipper OOK650 bandwidth) */
+    spi_write(radio, 0x12, CC_MDMCFG2_OOK);
+    /* AGCCTRL2 = 0x07: no DVGA attenuation limit, max LNA gain, 42 dB amplitude
+     * target — maximum OOK sensitivity, same as Flipper's OOK preset. */
+    spi_write(radio, 0x1B, 0x07);
 }
 
 /* -------------------------------- capture -------------------------------- */
@@ -124,7 +138,7 @@ esp_err_t pager_ook_capture(spi_device_handle_t radio, gpio_num_t data_gpio,
     spi_strobe(radio, 0x36); /* SIDLE */
     if (freq_hz)
         apply_frequency(radio, freq_hz);
-    spi_write(radio, 0x12, CC_MDMCFG2_OOK);
+    apply_ook_settings(radio);
     spi_write(radio, 0x02, 0x0D); /* GDO0: asynchronous data */
     spi_strobe(radio, 0x33); /* SCAL */
     vTaskDelay(pdMS_TO_TICKS(5));
@@ -210,6 +224,97 @@ esp_err_t pager_ook_transmit(spi_device_handle_t radio, gpio_num_t data_gpio,
     return ESP_OK;
 }
 
+/* ----------------------------- streaming ---------------------------------- */
+
+#define STREAM_BUF_SIZE RF_STREAM_BUF_SAMPLES
+
+static volatile uint32_t stream_ring[STREAM_BUF_SIZE];
+static volatile size_t stream_wr, stream_rd;
+static volatile bool stream_running;
+static volatile int64_t stream_last_edge_us;
+static cc_saved_regs_t stream_saved;
+static gpio_num_t stream_gpio;
+static bool stream_isr_service_owned;
+
+static void IRAM_ATTR stream_isr(void *arg)
+{
+    (void)arg;
+    int64_t now = esp_timer_get_time();
+    size_t wr = stream_wr;
+    size_t next_wr = (wr + 1U) % STREAM_BUF_SIZE;
+    if (next_wr != stream_rd) {
+        int64_t delta = now - stream_last_edge_us;
+        stream_ring[wr] = delta > 0 ? (uint32_t)delta : 0U;
+        stream_wr = next_wr;
+    }
+    stream_last_edge_us = now;
+}
+
+esp_err_t pager_ook_stream_start(spi_device_handle_t radio, gpio_num_t data_gpio,
+                                  uint32_t freq_hz)
+{
+    if (!radio)
+        return ESP_ERR_INVALID_ARG;
+
+    esp_err_t err = save_regs(radio, &stream_saved);
+    if (err != ESP_OK)
+        return err;
+
+    spi_strobe(radio, 0x36);
+    if (freq_hz)
+        apply_frequency(radio, freq_hz);
+    apply_ook_settings(radio);
+    spi_write(radio, 0x02, 0x0D);
+    spi_strobe(radio, 0x33);
+    vTaskDelay(pdMS_TO_TICKS(5));
+    spi_strobe(radio, 0x3A);
+    spi_strobe(radio, 0x34);
+    gpio_set_direction(data_gpio, GPIO_MODE_INPUT);
+
+    esp_err_t isr_err = gpio_install_isr_service(0);
+    stream_isr_service_owned = (isr_err == ESP_OK);
+    if (isr_err != ESP_OK && isr_err != ESP_ERR_INVALID_STATE) {
+        restore_rx(radio, data_gpio, &stream_saved);
+        return isr_err;
+    }
+
+    stream_gpio = data_gpio;
+    stream_wr = 0;
+    stream_rd = 0;
+    stream_last_edge_us = esp_timer_get_time();
+    stream_running = true;
+    gpio_set_intr_type(data_gpio, GPIO_INTR_ANYEDGE);
+    gpio_isr_handler_add(data_gpio, stream_isr, NULL);
+    return ESP_OK;
+}
+
+bool pager_ook_stream_poll(uint16_t *out_widths_us, size_t max_widths,
+                            size_t *out_count)
+{
+    *out_count = 0;
+    if (!stream_running)
+        return false;
+    while (*out_count < max_widths) {
+        size_t rd = stream_rd;
+        if (rd == stream_wr)
+            break;
+        uint32_t v = stream_ring[rd];
+        out_widths_us[(*out_count)++] = v > 0xFFFFU ? 0xFFFFU : (uint16_t)v;
+        stream_rd = (rd + 1U) % STREAM_BUF_SIZE;
+    }
+    return true;
+}
+
+void pager_ook_stream_stop(spi_device_handle_t radio, gpio_num_t data_gpio)
+{
+    stream_running = false;
+    gpio_isr_handler_remove(data_gpio);
+    gpio_set_intr_type(data_gpio, GPIO_INTR_DISABLE);
+    if (stream_isr_service_owned)
+        gpio_uninstall_isr_service();
+    restore_rx(radio, data_gpio, &stream_saved);
+}
+
 #else /* !RF_RAW_ENABLE */
 
 esp_err_t pager_ook_capture(spi_device_handle_t radio, gpio_num_t data_gpio,
@@ -229,6 +334,26 @@ esp_err_t pager_ook_transmit(spi_device_handle_t radio, gpio_num_t data_gpio,
 {
     (void)radio; (void)data_gpio; (void)freq_hz; (void)widths_us; (void)count;
     return ESP_ERR_NOT_SUPPORTED;
+}
+
+esp_err_t pager_ook_stream_start(spi_device_handle_t radio, gpio_num_t data_gpio,
+                                  uint32_t freq_hz)
+{
+    (void)radio; (void)data_gpio; (void)freq_hz;
+    return ESP_ERR_NOT_SUPPORTED;
+}
+
+bool pager_ook_stream_poll(uint16_t *out_widths_us, size_t max_widths,
+                            size_t *out_count)
+{
+    (void)out_widths_us; (void)max_widths;
+    if (out_count) *out_count = 0;
+    return false;
+}
+
+void pager_ook_stream_stop(spi_device_handle_t radio, gpio_num_t data_gpio)
+{
+    (void)radio; (void)data_gpio;
 }
 
 #endif

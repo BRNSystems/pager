@@ -28,9 +28,10 @@
 
 typedef struct {
     char name[PAGER_RFCODE_NAME_LEN];
-    uint32_t code;       /* 24-bit payload, MSB first */
+    uint32_t code;       /* payload, MSB first (may be 12 or 24 bits depending on protocol) */
     uint32_t pulse_us;   /* base pulse width T this frame was sent at */
     unsigned repeats;    /* back-to-back identical frames found */
+    unsigned bits;       /* bit count (12 or 24) */
 } pager_rfcode_match_t;
 
 /* Scan widths_us (alternating on/off, starting "on") for the longest run of

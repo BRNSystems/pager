@@ -5,7 +5,7 @@
 
 #include "pager_config.h"
 
-#define FRAME_WIDTHS  (2U + PAGER_RFCODE_BITS * 2U) /* sync pair + 24 bit pairs */
+#define FRAME_WIDTHS_MIN  (2U + 12U * 2U) /* sync pair + smallest (12-bit) frame */
 #define MIN_PULSE_US  60U
 #define MAX_PULSE_US  1500U
 
@@ -14,21 +14,52 @@ typedef struct {
     uint32_t sync_on_mult, sync_off_mult;
     uint32_t zero_on_mult, zero_off_mult;
     uint32_t one_on_mult, one_off_mult;
+    unsigned bits; /* 0 → use PAGER_RFCODE_BITS (24) */
 } protocol_def_t;
 
 /*
- * Ratio table for the common fixed-code PWM family (one short pulse T; sync
- * and each data bit are an on/off pair expressed as a multiple of T). Only
- * PRINCETON (PT2262/EV1527) is a widely documented, named standard; the
- * others are generic ratio variants seen across similar cheap encoders,
- * kept broad on purpose with a wide decode tolerance rather than claiming
- * exact compatibility with one specific chip.
+ * Ratio table for fixed-code OOK/PWM remotes (one short pulse T; sync and
+ * each data bit are an on/off pair expressed as multiples of T).
+ *
+ * "Princeton"/PT2262/EV1527 is the best-documented 24-bit standard.
+ * CAME, NICE, BFT and similar European barrier/gate protocols use 12-bit
+ * codes with different timing ratios. The others are generic ratio variants
+ * seen across cheap encoders of the same family.
+ *
+ * bits == 0 means 24 (PAGER_RFCODE_BITS).
+ * Wide tolerance (RF_PRINCETON_TOLERANCE_PCT) is applied to all entries.
  */
 static const protocol_def_t protocols[] = {
-    {"PRINCETON", 1, 31, 1, 3, 3, 1},
-    {"FIXED-B",   1, 10, 1, 2, 2, 1},
-    {"FIXED-C",   1,  6, 1, 3, 3, 1},
-    {"FIXED-D",   2, 62, 1, 6, 6, 1},
+    /* ---- 24-bit PWM family ---- */
+    {"PRINCETON", 1, 31, 1, 3, 3, 1, 0},   /* PT2262 / EV1527 */
+    {"HT6P20B",   1, 43, 1, 3, 3, 1, 0},   /* HT6P20B: longer sync gap */
+    {"SMC5326",   1, 32, 1, 2, 2, 1, 0},   /* SMC5326 / SMC918 */
+    {"FIXED-B",   1, 10, 1, 2, 2, 1, 0},
+    {"FIXED-C",   1,  6, 1, 3, 3, 1, 0},
+    {"FIXED-D",   2, 62, 1, 6, 6, 1, 0},
+    /* ---- 12-bit European barrier/gate family ---- */
+    {"CAME",      1, 71, 1, 3, 3, 1, 12},  /* CAME 12-bit (T≈320 µs) */
+    {"NICE",      2,  2, 2, 1, 1, 2, 12},  /* NICE/BFT bi-phase 12-bit */
+    /* ---- Additional PWM fixed-code protocols ---- */
+    {"NICE-FLO",  1, 33, 1, 2, 2, 1, 12},  /* NICE FLO 12-bit  T≈500 µs */
+    {"HT12E",     1, 71, 1, 3, 3, 1, 12},  /* HT12E 12-bit (same sync class as CAME) */
+    {"KANGTAI",   1, 25, 1, 2, 2, 1, 12},  /* Kangtai/KEELOQ clone 12-bit */
+    {"AIRFORCE",  2, 46, 1, 3, 3, 1, 12},  /* Airforce 12-bit barrier */
+    {"DOITRAND",  1, 10, 1, 2, 2, 1, 12},  /* Doitrand 12-bit short sync */
+    {"CAME24",    1, 36, 1, 3, 3, 1,  0},  /* CAME 24-bit long-sync variant */
+    {"CAME-TWIN", 1, 71, 1, 2, 2, 1,  0},  /* CAME twin-button 24-bit */
+    {"GIBIDI",    1, 32, 1, 3, 3, 1,  0},  /* Gibidi/Nixia/Brink 24-bit */
+    {"CLEMSA",    1, 25, 1, 3, 3, 1,  0},  /* Clemsa/Doorhan 24-bit */
+    {"NICE24",    2,  2, 2, 1, 1, 2,  0},  /* NICE 24-bit bi-phase */
+    {"BETT",      1, 36, 1, 2, 2, 1,  0},  /* Bett 24-bit */
+    {"LINEAR",    1, 20, 1, 2, 2, 1,  0},  /* Linear/Multi-code 24-bit */
+    {"INFRA",     2, 10, 1, 2, 2, 1,  0},  /* Infra 24-bit long sync */
+    {"SOMMER",    1, 10, 1, 1, 1, 3,  0},  /* Sommer 24-bit (inverted timing) */
+    {"FIXED-E",   1, 15, 1, 3, 3, 1,  0},  /* generic 1T/15T sync */
+    {"FIXED-F",   1, 20, 1, 3, 3, 1,  0},  /* generic 1T/20T sync */
+    {"FIXED-G",   1, 25, 1, 3, 3, 1,  0},  /* generic 1T/25T sync */
+    {"FIXED-H",   3,  3, 1, 3, 3, 1,  0},  /* 3T/3T sync variant */
+    {"FIXED-I",   1,  8, 1, 2, 2, 1,  0},  /* 1T/8T short sync */
 };
 #define PROTOCOL_COUNT (sizeof(protocols) / sizeof(protocols[0]))
 
@@ -40,15 +71,16 @@ static bool within_pct(uint32_t value, uint32_t target, unsigned pct)
     return value + tol >= target && value <= target + tol;
 }
 
-/* Decode one 24-bit frame starting right after a sync pair at widths_us[at]. */
+/* Decode one frame starting right after a sync pair at widths_us[at]. */
 static bool decode_frame(const uint16_t *widths_us, size_t count, size_t at,
                          const protocol_def_t *p, uint32_t pulse_us,
                          uint32_t *out_code)
 {
-    if (at + PAGER_RFCODE_BITS * 2U > count)
+    unsigned nbits = p->bits ? p->bits : PAGER_RFCODE_BITS;
+    if (at + nbits * 2U > count)
         return false;
     uint32_t code = 0;
-    for (unsigned bit = 0; bit < PAGER_RFCODE_BITS; bit++) {
+    for (unsigned bit = 0; bit < nbits; bit++) {
         uint32_t on = widths_us[at + bit * 2U];
         uint32_t off = widths_us[at + bit * 2U + 1U];
         bool is_one;
@@ -88,8 +120,9 @@ static bool decode_with(const uint16_t *widths_us, size_t count,
         if (!decode_frame(widths_us, count, i + 2U, p, pulse_us, &code))
             continue;
 
+        unsigned nbits = p->bits ? p->bits : PAGER_RFCODE_BITS;
         unsigned repeats = 1U;
-        size_t j = i + 2U + PAGER_RFCODE_BITS * 2U;
+        size_t j = i + 2U + nbits * 2U;
         while (j + 1U < count) {
             uint32_t on2 = widths_us[j];
             uint32_t off2 = widths_us[j + 1U];
@@ -101,7 +134,7 @@ static bool decode_with(const uint16_t *widths_us, size_t count,
                 code2 != code)
                 break;
             repeats++;
-            j += 2U + PAGER_RFCODE_BITS * 2U;
+            j += 2U + nbits * 2U;
         }
 
         if (repeats > best_repeats) {
@@ -109,6 +142,9 @@ static bool decode_with(const uint16_t *widths_us, size_t count,
             best_code = code;
             best_pulse = pulse_us;
         }
+
+        /* Skip past the full matched run to avoid re-processing it */
+        i = j - 1U;
     }
 
     if (best_repeats == 0U)
@@ -116,6 +152,7 @@ static bool decode_with(const uint16_t *widths_us, size_t count,
     out->code = best_code;
     out->pulse_us = best_pulse;
     out->repeats = best_repeats;
+    out->bits = p->bits ? p->bits : PAGER_RFCODE_BITS;
     strlcpy(out->name, p->name, sizeof(out->name));
     return true;
 }
@@ -123,7 +160,7 @@ static bool decode_with(const uint16_t *widths_us, size_t count,
 bool pager_rfcode_decode(const uint16_t *widths_us, size_t count,
                          pager_rfcode_match_t *out)
 {
-    if (!widths_us || !out || count < FRAME_WIDTHS)
+    if (!widths_us || !out || count < FRAME_WIDTHS_MIN)
         return false;
 
     pager_rfcode_match_t best = {0};
@@ -157,6 +194,9 @@ size_t pager_rfcode_encode(const char *protocol_name, uint32_t code24,
     if (!p)
         return 0U;
 
+    unsigned enc_bits = p->bits ? p->bits : PAGER_RFCODE_BITS;
+    size_t frame_widths = 2U + enc_bits * 2U;
+
     uint32_t mults[6] = {p->sync_on_mult, p->sync_off_mult, p->zero_on_mult,
                         p->zero_off_mult, p->one_on_mult, p->one_off_mult};
     uint32_t max_mult = 0;
@@ -168,11 +208,11 @@ size_t pager_rfcode_encode(const char *protocol_name, uint32_t code24,
 
     size_t idx = 0;
     for (unsigned r = 0; r < repeats; r++) {
-        if (idx + FRAME_WIDTHS > max_widths)
+        if (idx + frame_widths > max_widths)
             break;
         out_widths_us[idx++] = (uint16_t)(pulse_us * p->sync_on_mult);
         out_widths_us[idx++] = (uint16_t)(pulse_us * p->sync_off_mult);
-        for (int bit = (int)PAGER_RFCODE_BITS - 1; bit >= 0; bit--) {
+        for (int bit = (int)enc_bits - 1; bit >= 0; bit--) {
             bool is_one = ((code24 >> bit) & 1U) != 0U;
             out_widths_us[idx++] = (uint16_t)(pulse_us *
                 (is_one ? p->one_on_mult : p->zero_on_mult));
@@ -185,7 +225,7 @@ size_t pager_rfcode_encode(const char *protocol_name, uint32_t code24,
 
 const char *pager_rfcode_protocol_names(void)
 {
-    static char names[PROTOCOL_COUNT * (PAGER_RFCODE_NAME_LEN + 1U)];
+    static char names[32 * (PAGER_RFCODE_NAME_LEN + 1U)];
     if (!names[0]) {
         size_t pos = 0;
         for (size_t i = 0; i < PROTOCOL_COUNT; i++) {

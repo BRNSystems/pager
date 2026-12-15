@@ -224,7 +224,16 @@
 #define RF_RAW_SEND_MAX_PULSES   96U      /* pulses accepted directly in one RFSEND line */
 #endif
 #ifndef BLE_ALLOW_RF_RAW
-#define BLE_ALLOW_RF_RAW         1        /* allow RFCAP / RFPLAY / RFSEND */
+#define BLE_ALLOW_RF_RAW         1        /* allow RFCAP / RFPLAY / RFSEND / RFSTREAM */
+#endif
+/* Ring-buffer depth for RFSTREAM (each slot = 4 bytes while streaming).
+ * 4096 slots ≈ several seconds of a typical OOK remote. */
+#ifndef RF_STREAM_BUF_SAMPLES
+#define RF_STREAM_BUF_SAMPLES    4096U
+#endif
+/* How many samples to drain per main-loop iteration and ship over BLE. */
+#ifndef RF_STREAM_CHUNK_SIZE
+#define RF_STREAM_CHUNK_SIZE     64U
 #endif
 
 /* A family of fixed-code (non-rolling) protocols decoded/encoded on-device
@@ -253,7 +262,29 @@
 #define RF_PRINCETON_DEFAULT_REPEATS  4U
 #endif
 #ifndef RF_PRINCETON_MAX_REPEATS
-#define RF_PRINCETON_MAX_REPEATS     10U  /* bounds the RFCODESEND encode buffer */
+#define RF_PRINCETON_MAX_REPEATS     50U  /* bounds the RFCODESEND encode buffer */
+#endif
+
+/* -------------------- Manchester / bi-phase OOK decode ------------------- */
+#ifndef RF_MANCHESTER_ENABLE
+#define RF_MANCHESTER_ENABLE         1
+#endif
+
+/* --------------------- Frequency analyzer (live RSSI) -------------------- */
+/* Number of sweep bins for RFFAN / UI_FA.  128/2=64 fits the 128-px OLED. */
+#ifndef FA_BINS
+#define FA_BINS                      64U
+#endif
+/* Frequency step between adjacent bins (Hz). */
+#ifndef FA_STEP_HZ
+#define FA_STEP_HZ                   50000UL
+#endif
+/* RSSI floor and ceiling for the OLED bar chart (dBm). */
+#ifndef FA_RSSI_MIN
+#define FA_RSSI_MIN                  (-100)
+#endif
+#ifndef FA_RSSI_MAX
+#define FA_RSSI_MAX                  (-20)
 #endif
 
 /* --------------------- RF remote logger (flash) ----------------------- */
@@ -282,6 +313,61 @@
 #endif
 #ifndef BLE_ALLOW_RF_LOG
 #define BLE_ALLOW_RF_LOG         1        /* allow RFLOG / RFLOGREAD / RFLOGCLEAR */
+#endif
+
+/* ---- Long-run noise-filtered remote hunting (in-RAM dedup table) ---- */
+/*
+ * RFHUNT runs repeated short OOK windows for up to N minutes.  Every decoded
+ * code is tracked in a RAM table; a code is only forwarded over BLE once it
+ * has been seen at least min_hits times, so single-shot noise decodes are
+ * silently dropped.  Useful for grabbing remotes from busy environments.
+ */
+#ifndef RF_HUNT_ENABLE
+#define RF_HUNT_ENABLE          1
+#endif
+#ifndef RFHUNT_MAX_CODES
+#define RFHUNT_MAX_CODES        64U   /* unique code slots */
+#endif
+#ifndef RFHUNT_DEFAULT_CAP_MS
+#define RFHUNT_DEFAULT_CAP_MS   400U  /* per-window capture length */
+#endif
+
+/* ---------------------- On-device script engine ----------------------- */
+/*
+ * Scripts are plain-text .scr files in SPIFFS (one command per line).
+ * Most lines are BLE commands dispatched verbatim.  Additional keywords:
+ *   DELAY <ms>              — sleep without blocking BLE
+ *   LOOP [n]                — repeat n times (omit for forever)
+ *   ENDLOOP
+ *   IF $VAR OP val          — $PULSES / $DECODED / $CODE
+ *   ELSE  /  ENDIF
+ *   PRINT <text>            — send "SCRIPT: text\n" over BLE
+ *   STOP                    — end script
+ * Variable substitution: $PULSES $DECODED $CODE $PROTO are replaced before
+ * dispatching each command line.
+ */
+#ifndef SCRIPT_ENABLE
+#define SCRIPT_ENABLE           1
+#endif
+#ifndef SCRIPT_LOOP_DEPTH
+#define SCRIPT_LOOP_DEPTH       4U
+#endif
+#ifndef SCRIPT_LINE_MAX
+#define SCRIPT_LINE_MAX         128U
+#endif
+
+/* -------------------- OOK binary flash recording --------------------- */
+/*
+ * Long, continuous OOK recording directly to SPIFFS.  RFREC START/STOP
+ * drives the same streaming ring buffer as RFSTREAM but drains it into a
+ * compact binary .ook file: 8-byte header (magic "OOK\x01" + freq_hz) then
+ * raw uint16_t pulse widths.  ~3× smaller than Flipper .sub ASCII.
+ * After stopping, RFLOAD <name> loads the file into the replay buffer so
+ * RFPLAY / RFDECODE / RFSAVE all work on the recorded data.
+ * RFSTREAM and RFREC are mutually exclusive (they share the ISR ring).
+ */
+#ifndef RF_REC_ENABLE
+#define RF_REC_ENABLE   1
 #endif
 
 /* ----------------------------- Receiver ------------------------------ */

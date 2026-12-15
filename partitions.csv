@@ -1,0 +1,6 @@
+# ESP32-H2 pager — custom partition table, 4 MB flash
+# Name,   Type, SubType,  Offset,   Size
+nvs,      data, nvs,      0x9000,  0x6000
+phy_init, data, phy,      0xf000,  0x1000
+factory,  app,  factory,  0x10000, 0x160000
+spiffs,   data, spiffs,   0x170000,0x290000

@@ -184,6 +184,9 @@ static int gap_event(struct ble_gap_event *event, void *arg)
 
 static void advertise(void)
 {
+    /* Stop any stale advertising before reconfiguring. */
+    ble_gap_adv_stop();
+
     struct ble_hs_adv_fields fields = {0};
     fields.flags = BLE_HS_ADV_F_DISC_GEN | BLE_HS_ADV_F_BREDR_UNSUP;
     fields.name = (const uint8_t *)ble_svc_gap_device_name();
@@ -198,7 +201,8 @@ static void advertise(void)
     rsp.uuids128 = (ble_uuid128_t *)&uuid_service;
     rsp.num_uuids128 = 1;
     rsp.uuids128_is_complete = 1;
-    ble_gap_adv_rsp_set_fields(&rsp);
+    if (ble_gap_adv_rsp_set_fields(&rsp) != 0)
+        ESP_LOGW(TAG, "scan-response set failed; UUID may be missing");
 
     struct ble_gap_adv_params params = {
         .conn_mode = BLE_GAP_CONN_MODE_UND,
@@ -259,8 +263,12 @@ esp_err_t pager_ble_start(void)
     ble_hs_cfg.sm_sc = 1;
     ble_hs_cfg.sm_bonding = BLE_BONDING;
     if (BLE_BONDING) {
-        ble_hs_cfg.sm_our_key_dist |= BLE_SM_PAIR_KEY_DIST_ENC;
-        ble_hs_cfg.sm_their_key_dist |= BLE_SM_PAIR_KEY_DIST_ENC;
+        /* ENC: LTK so we can re-encrypt without re-pairing.
+         * ID:  IRK so we can resolve the phone's random resolvable address
+         *      after a reconnect — without this the phone looks like a new
+         *      device every reboot and forces a fresh pairing. */
+        ble_hs_cfg.sm_our_key_dist |= BLE_SM_PAIR_KEY_DIST_ENC | BLE_SM_PAIR_KEY_DIST_ID;
+        ble_hs_cfg.sm_their_key_dist |= BLE_SM_PAIR_KEY_DIST_ENC | BLE_SM_PAIR_KEY_DIST_ID;
     }
 
     ble_svc_gap_init();
@@ -307,6 +315,10 @@ void pager_ble_stop(void)
 
 bool pager_ble_next_command(char *out, size_t out_len)
 {
+    /* Watchdog: restart advertising if idle (not connected, not already advertising). */
+    if (active && conn_handle == BLE_HS_CONN_HANDLE_NONE && !ble_gap_adv_active())
+        advertise();
+
     cmd_t cmd;
     if (!cmd_queue || xQueueReceive(cmd_queue, &cmd, 0) != pdTRUE)
         return false;

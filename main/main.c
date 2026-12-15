@@ -23,6 +23,8 @@
 #include <string.h>
 #include <stdlib.h>
 #include <strings.h>
+#include <dirent.h>
+#include <sys/stat.h>
 
 #include "freertos/FreeRTOS.h"
 #include "freertos/task.h"
@@ -40,8 +42,11 @@
 #include "esp_adc/adc_cali_scheme.h"
 #include "nvs.h"
 #include "nvs_flash.h"
+#include "esp_spiffs.h"
 #include "pager_ble.h"
 #include "pager_config.h"
+#include "pager_manchester.h"
+#include "pager_sensor.h"
 #include "pager_ook.h"
 #include "pager_presets.h"
 #include "pager_rfcode.h"
@@ -249,6 +254,42 @@ static void cc1101_retune(uint32_t frequency_hz)
     setting_save_u32(FREQ_NVS_KEY, radio_frequency_hz);
     ESP_LOGI(TAG, "Receiver tuned to %lu Hz",
              (unsigned long)radio_frequency_hz);
+}
+
+/* CC1101 register presets for different modulation modes. */
+typedef struct {
+    const char *name;
+    uint8_t mdmcfg4; /* BW + DRATE_E */
+    uint8_t mdmcfg3; /* DRATE_M */
+    uint8_t mdmcfg2; /* modulation / sync */
+    uint8_t deviatn;
+    uint8_t pktctrl0; /* 0x32=async, 0x00=packet */
+} cc_preset_t;
+static const cc_preset_t cc_presets[] = {
+    {"OOK650",  0x17, 0x32, 0x30, 0x00, 0x32},  /* OOK 650 kHz BW (Flipper OOK650) */
+    {"OOK270",  0x67, 0x32, 0x30, 0x00, 0x32},  /* OOK 270 kHz BW (Flipper OOK270) */
+    {"FSK9K6",  0x27, 0xCA, 0x02, 0x15, 0x32},  /* 2-FSK 9600 baud async */
+    {"FSK2K4",  0x96, 0x83, 0x02, 0x15, 0x32},  /* 2-FSK 2400 baud async */
+    {"GFSK9K9", 0xC8, 0x93, 0x12, 0x34, 0x32},  /* Gaussian FSK 9.99 kbps (sensors, Oregon v3) */
+    {"POCSAG",  CC1101_MDMCFG4, CC1101_MDMCFG3, 0x00, CC1101_DEVIATN, 0x32},
+};
+#define CC_PRESET_COUNT (sizeof(cc_presets) / sizeof(cc_presets[0]))
+
+static void cc1101_apply_preset(unsigned idx)
+{
+    if (idx >= CC_PRESET_COUNT)
+        return;
+    const cc_preset_t *p = &cc_presets[idx];
+    cc_strobe(0x36);            /* SIDLE */
+    cc_write(0x08, p->pktctrl0);
+    cc_write(0x10, p->mdmcfg4);
+    cc_write(0x11, p->mdmcfg3);
+    cc_write(0x12, p->mdmcfg2);
+    cc_write(0x15, p->deviatn);
+    cc_strobe(0x33);            /* SCAL */
+    vTaskDelay(pdMS_TO_TICKS(5));
+    cc_strobe(0x34);            /* SRX */
+    ESP_LOGI(TAG, "CC1101 preset applied: %s", p->name);
 }
 
 /* ------------------------------ SSD1306 ------------------------------ */
@@ -486,6 +527,38 @@ static uint32_t ble_shown_passkey;
 #if RF_RAW_ENABLE && RF_LOG_ENABLE
 static bool rf_log_active; /* blocks light sleep; see ui_allows_light_sleep() */
 #endif
+#if RF_RAW_ENABLE
+static bool rf_stream_active; /* streaming capture to BLE; also blocks light sleep */
+static uint16_t rf_stream_chunk[RF_STREAM_CHUNK_SIZE];
+static bool rf_rec_active;    /* recording stream to SPIFFS binary .ook */
+static FILE *rf_rec_file;
+static uint32_t rf_rec_count;
+static char rf_rec_fname[64];
+#endif
+
+/* RFHUNT and Script engine forward declarations (bodies defined later). */
+#if RF_HUNT_ENABLE && RF_PRINCETON_ENABLE
+static bool rf_hunt_active;
+#endif
+#if SCRIPT_ENABLE
+typedef struct { FILE *f; bool active; TickType_t resume_at;
+                 long loop_fpos[4]; uint32_t loop_rem[4]; int loop_sp;
+                 int skip_depth; int if_depth;
+                 int32_t v_pulses, v_decoded, v_code;
+                 char v_proto[12]; } script_ctx_t;
+static script_ctx_t sct;
+#endif
+
+/* Frequency analyzer state. */
+#if FA_BINS > 0
+static bool    rf_fa_active;
+static bool    rf_fa_ble;        /* stream results over BLE after each sweep */
+static int8_t  fa_rssi[FA_BINS];
+static uint32_t fa_center_hz;
+static uint32_t fa_step_hz;
+static uint32_t rf_fa_saved_freq;
+#endif
+
 static unsigned ui_screen;
 static unsigned menu_cursor;
 static bool live_page;
@@ -755,7 +828,8 @@ enum {
     UI_TUNE,
     UI_TX,
     UI_RF,     /* "RF TOOLS": one-button access to the logger/scan/replay */
-    UI_RFLOG   /* browse the saved RF log, same pattern as UI_HISTORY */
+    UI_RFLOG,  /* browse the saved RF log, same pattern as UI_HISTORY */
+    UI_FA      /* frequency analyzer / spectrum view */
 };
 
 static TickType_t page_alert_until;
@@ -1011,6 +1085,31 @@ static void ui_draw_rf(void)
     oled_text(0, 57, "BOOT TAP NEXT / HOLD");
 }
 
+#if FA_BINS > 0
+static void ui_draw_fa(void)
+{
+    char line[24];
+    snprintf(line, sizeof(line), "SPECTRUM %lu.%02luM",
+             (unsigned long)(fa_center_hz / 1000000UL),
+             (unsigned long)((fa_center_hz / 10000UL) % 100UL));
+    oled_text(0, 0, line);
+
+    for (unsigned b = 0; b < FA_BINS; b++) {
+        int rssi = fa_rssi[b];
+        if (rssi < FA_RSSI_MIN) rssi = FA_RSSI_MIN;
+        if (rssi > FA_RSSI_MAX) rssi = FA_RSSI_MAX;
+        int bar_h = (rssi - FA_RSSI_MIN) * 54 / (FA_RSSI_MAX - FA_RSSI_MIN);
+        if (bar_h < 0)  bar_h = 0;
+        if (bar_h > 54) bar_h = 54;
+        int x = (int)b * 2;
+        for (int y = 63; y >= 64 - bar_h; y--) {
+            oled_pixel(x,     y);
+            oled_pixel(x + 1, y);
+        }
+    }
+}
+#endif /* FA_BINS > 0 */
+
 /* Defined later, once the RF log storage below exists; forward-declared
  * near the other early UI prototypes so ui_render()/ui_short_press() can
  * reach them here. */
@@ -1049,6 +1148,10 @@ static void ui_render(void)
 #if RF_RAW_ENABLE && RF_LOG_ENABLE
     else if (ui_screen == UI_RFLOG)
         ui_draw_rflog();
+#endif
+#if FA_BINS > 0
+    else if (ui_screen == UI_FA)
+        ui_draw_fa();
 #endif
     else
         ui_draw_live();
@@ -1842,6 +1945,18 @@ static bool ui_allows_light_sleep(TickType_t now)
 #if RF_RAW_ENABLE && RF_LOG_ENABLE
         rf_log_active ||
 #endif
+#if RF_RAW_ENABLE
+        rf_stream_active || rf_rec_active ||
+#endif
+#if FA_BINS > 0
+        rf_fa_active ||
+#endif
+#if RF_HUNT_ENABLE && RF_PRINCETON_ENABLE
+        rf_hunt_active ||
+#endif
+#if SCRIPT_ENABLE
+        sct.active ||
+#endif
         message_active || batch_locked ||
         (int32_t)(now - page_alert_until) < 0 ||
         now - ui_last_activity < pdMS_TO_TICKS(OLED_IDLE_OFF_MS))
@@ -2068,16 +2183,108 @@ static bool parse_width_csv(char *csv, uint16_t *out, size_t max, size_t *out_co
 }
 
 #if RF_PRINCETON_ENABLE
-/* Try to decode the stored capture as any known fixed-code protocol and
- * report it; returns false (silently) if nothing matched. */
+/* Try all known fixed-code and Manchester protocols; report all matches. */
 static bool rf_raw_report_decode(void)
 {
+    bool any = false;
     pager_rfcode_match_t m;
-    if (!pager_rfcode_decode(rf_raw_widths, rf_raw_count, &m))
-        return false;
-    pager_ble_printf("%s %06lX T=%lu REPEATS=%u\n", m.name, (unsigned long)m.code,
-                     (unsigned long)m.pulse_us, m.repeats);
-    return true;
+    if (pager_rfcode_decode(rf_raw_widths, rf_raw_count, &m)) {
+        pager_ble_printf("%s %06lX T=%lu REPEATS=%u BITS=%u\n", m.name,
+                         (unsigned long)m.code, (unsigned long)m.pulse_us,
+                         m.repeats, m.bits);
+        any = true;
+    }
+#if RF_MANCHESTER_ENABLE
+    pager_rfcode_match_t mm;
+    if (pager_manchester_decode(rf_raw_widths, rf_raw_count, &mm)) {
+        pager_ble_printf("%s %06lX T=%lu REPEATS=%u BITS=%u\n", mm.name,
+                         (unsigned long)mm.code, (unsigned long)mm.pulse_us,
+                         mm.repeats, mm.bits);
+        any = true;
+    }
+#endif
+#if RF_SENSOR_ENABLE
+    pager_sensor_t sens;
+    if (pager_sensor_decode(rf_raw_widths, rf_raw_count, &sens)) {
+        char sensor_line[80];
+        int pos = snprintf(sensor_line, sizeof(sensor_line),
+                           "SENSOR %s ID=%04X", sens.protocol, sens.sensor_id);
+        if (sens.temp_c10 != SENSOR_TEMP_INVALID)
+            pos += snprintf(sensor_line + pos, sizeof(sensor_line) - (size_t)pos,
+                            " TEMP=%d.%dC",
+                            sens.temp_c10 / 10,
+                            (int)(sens.temp_c10 < 0 ? -sens.temp_c10 : sens.temp_c10) % 10);
+        if (sens.humidity != SENSOR_HUM_INVALID)
+            pos += snprintf(sensor_line + pos, sizeof(sensor_line) - (size_t)pos,
+                            " HUM=%d%%", (int)sens.humidity);
+        if (sens.channel != -1)
+            pos += snprintf(sensor_line + pos, sizeof(sensor_line) - (size_t)pos,
+                            " CH=%d", (int)sens.channel);
+        if (sens.battery_ok != 0xFF)
+            pos += snprintf(sensor_line + pos, sizeof(sensor_line) - (size_t)pos,
+                            " BATT=%s", sens.battery_ok ? "OK" : "LOW");
+        (void)pos;
+        pager_ble_send(sensor_line);
+        pager_ble_send("\n");
+        any = true;
+    }
+#endif
+    return any;
+}
+
+/* Auto-save rf_raw_widths to SPIFFS (called after long captures). */
+static void rf_raw_autosave(void)
+{
+    char fname[64];
+    snprintf(fname, sizeof(fname), "/spiffs/auto_%lu.sub",
+             (unsigned long)(xTaskGetTickCount() / 1000U));
+    FILE *f = fopen(fname, "w");
+    if (!f) return;
+    fprintf(f, "Filetype: Flipper SubGhz RAW File\nVersion: 1\n");
+    fprintf(f, "Frequency: %lu\n", (unsigned long)rf_raw_freq_hz);
+    fprintf(f, "Preset: FuriHalSubGhzPresetOok650Async\nProtocol: RAW\n");
+    for (size_t si = 0; si < rf_raw_count; ) {
+        fputs("RAW_Data:", f);
+        for (unsigned col = 0; col < 80U && si < rf_raw_count; col++, si++) {
+            int sign = ((si & 1U) == 0U) ? 1 : -1;
+            fprintf(f, " %d", sign * (int)(uint32_t)rf_raw_widths[si]);
+        }
+        fputc('\n', f);
+    }
+    fclose(f);
+    pager_ble_printf("AUTO-SAVED %s (%u pulses)\n",
+                     fname + 8U /* skip "/spiffs/" */, (unsigned)rf_raw_count);
+}
+
+/* Binary .ook format: 4-byte magic "OOK\x01" + uint32_t freq_hz, then raw
+ * uint16_t pulse widths until EOF.  ~3× smaller than Flipper .sub text. */
+static bool ook_bin_save(const char *fname, const uint16_t *w, size_t n, uint32_t freq)
+{
+    FILE *f = fopen(fname, "wb");
+    if (!f) return false;
+    const uint8_t magic[4] = {'O','O','K',1};
+    bool ok = fwrite(magic, 1, 4, f) == 4 &&
+              fwrite(&freq, 4, 1, f) == 1 &&
+              fwrite(w, 2, n, f) == n;
+    fclose(f);
+    return ok;
+}
+
+static bool ook_bin_load(const char *fname, uint16_t *w, size_t max,
+                          size_t *out_n, uint32_t *out_freq)
+{
+    FILE *f = fopen(fname, "rb");
+    if (!f) return false;
+    uint8_t magic[4];
+    uint32_t freq;
+    if (fread(magic, 1, 4, f) != 4 || magic[0]!='O' || magic[1]!='O' ||
+        magic[2]!='K' || magic[3]!=1 || fread(&freq, 4, 1, f) != 1) {
+        fclose(f); return false;
+    }
+    *out_freq = freq;
+    *out_n = fread(w, 2, max, f);
+    fclose(f);
+    return *out_n > 0;
 }
 
 static bool parse_hex_u32(const char *text, uint32_t max, uint32_t *out)
@@ -2246,6 +2453,248 @@ static void rf_log_set_active(bool on)
         rf_raw_end();
     }
 }
+
+/* =====================================================================
+ * RFHUNT — noise-filtered long-run passive remote collection
+ * ===================================================================== */
+#if RF_HUNT_ENABLE && RF_PRINCETON_ENABLE
+
+typedef struct {
+    uint32_t code;
+    char     proto[PAGER_RFCODE_NAME_LEN];
+    uint32_t pulse_us;
+    uint32_t hits;
+    uint32_t freq_hz;
+} rfhunt_entry_t;
+
+static rfhunt_entry_t  rf_hunt_table[RFHUNT_MAX_CODES];
+static uint32_t        rf_hunt_count;
+static uint32_t        rf_hunt_min_hits;
+static uint32_t        rf_hunt_cap_ms;
+static TickType_t      rf_hunt_end_tick;
+/* rf_hunt_active declared at top-of-file */
+
+static void rf_hunt_poll(void)
+{
+    size_t cnt = 0;
+    if (pager_ook_capture(cc_dev, PIN_CC1101_GDO0, 0,
+                          rf_hunt_cap_ms, rf_raw_widths,
+                          RF_RAW_MAX_SAMPLES, &cnt) != ESP_OK || cnt == 0)
+        return;
+
+    pager_rfcode_match_t m;
+    bool got = pager_rfcode_decode(rf_raw_widths, cnt, &m);
+#if RF_MANCHESTER_ENABLE
+    if (!got) got = pager_manchester_decode(rf_raw_widths, cnt, &m);
+#endif
+    if (!got) return;
+
+    /* Dedup by proto+code */
+    for (uint32_t i = 0; i < rf_hunt_count; i++) {
+        if (rf_hunt_table[i].code == m.code &&
+            !strcmp(rf_hunt_table[i].proto, m.name)) {
+            uint32_t prev = rf_hunt_table[i].hits++;
+            if (prev + 1 == rf_hunt_min_hits)
+                pager_ble_printf("RFHUNT HIT %s CODE=%06lX HITS=%lu\n",
+                                 m.name, (unsigned long)m.code,
+                                 (unsigned long)(prev + 1));
+            else if (rf_hunt_min_hits > 0 && (prev + 1) % 10 == 0)
+                pager_ble_printf("RFHUNT UPDATE %s CODE=%06lX HITS=%lu\n",
+                                 m.name, (unsigned long)m.code,
+                                 (unsigned long)(prev + 1));
+            return;
+        }
+    }
+    if (rf_hunt_count >= RFHUNT_MAX_CODES) return; /* table full */
+    rfhunt_entry_t *e = &rf_hunt_table[rf_hunt_count++];
+    strlcpy(e->proto, m.name, sizeof(e->proto));
+    e->code    = m.code;
+    e->pulse_us = m.pulse_us;
+    e->hits    = 1;
+    e->freq_hz = radio_frequency_hz;
+    /* Always report newly-seen codes so the companion can track them */
+    pager_ble_printf("RFHUNT NEW %s CODE=%06lX T=%luus FREQ=%lu\n",
+                     m.name, (unsigned long)m.code,
+                     (unsigned long)m.pulse_us, (unsigned long)e->freq_hz);
+}
+
+static void rf_hunt_print_results(void)
+{
+    uint32_t confirmed = 0;
+    for (uint32_t i = 0; i < rf_hunt_count; i++)
+        if (rf_hunt_table[i].hits >= rf_hunt_min_hits) confirmed++;
+    pager_ble_printf("RFHUNT DONE CODES=%lu CONFIRMED=%lu\n",
+                     (unsigned long)rf_hunt_count, (unsigned long)confirmed);
+    for (uint32_t i = 0; i < rf_hunt_count; i++) {
+        rfhunt_entry_t *e = &rf_hunt_table[i];
+        if (e->hits >= rf_hunt_min_hits)
+            pager_ble_printf("RFHUNT R %s CODE=%06lX HITS=%lu T=%luus\n",
+                             e->proto, (unsigned long)e->code,
+                             (unsigned long)e->hits, (unsigned long)e->pulse_us);
+    }
+}
+
+#endif /* RF_HUNT_ENABLE && RF_PRINCETON_ENABLE */
+
+/* =====================================================================
+ * Script engine — coroutine executed one line per main-loop tick
+ * ===================================================================== */
+#if SCRIPT_ENABLE
+static void ble_handle_command(char *line); /* forward declaration */
+
+/* script_ctx_t and sct declared at top-of-file */
+
+/* Substitute $PULSES / $DECODED / $CODE / $PROTO into src → dst. */
+static void sct_subst(char *dst, size_t dstsz, const char *src)
+{
+    size_t di = 0;
+    for (size_t si = 0; src[si] && di + 1 < dstsz; si++) {
+        if (src[si] != '$') { dst[di++] = src[si]; continue; }
+        const char *var = src + si + 1;
+        const char *repl = NULL;
+        char numbuf[16];
+        if (!strncmp(var, "PULSES", 6))  { snprintf(numbuf, sizeof(numbuf), "%ld", (long)sct.v_pulses); repl = numbuf; si += 6; }
+        else if (!strncmp(var, "DECODED", 7)) { snprintf(numbuf, sizeof(numbuf), "%ld", (long)sct.v_decoded); repl = numbuf; si += 7; }
+        else if (!strncmp(var, "CODE", 4))    { snprintf(numbuf, sizeof(numbuf), "%lX", (long)sct.v_code); repl = numbuf; si += 4; }
+        else if (!strncmp(var, "PROTO", 5))   { repl = sct.v_proto; si += 5; }
+        else { dst[di++] = '$'; continue; }
+        while (repl && *repl && di + 1 < dstsz) dst[di++] = *repl++;
+    }
+    dst[di] = '\0';
+}
+
+/* Evaluate a simple condition: "$VAR OP value" */
+static bool sct_eval(const char *expr)
+{
+    char vname[12] = ""; long lhs = 0, rhs = 0;
+    char op[3] = "";
+    char rhs_s[32] = "";
+    if (sscanf(expr, "%11s %2s %31s", vname, op, rhs_s) < 3) return false;
+    if (!strcmp(vname, "$PULSES"))  lhs = sct.v_pulses;
+    else if (!strcmp(vname, "$DECODED")) lhs = sct.v_decoded;
+    else if (!strcmp(vname, "$CODE"))    lhs = sct.v_code;
+    else return false;
+    rhs = atol(rhs_s);
+    if (!strcmp(op, ">"))  return lhs >  rhs;
+    if (!strcmp(op, "<"))  return lhs <  rhs;
+    if (!strcmp(op, ">=")) return lhs >= rhs;
+    if (!strcmp(op, "<=")) return lhs <= rhs;
+    if (!strcmp(op, "==")) return lhs == rhs;
+    if (!strcmp(op, "!=")) return lhs != rhs;
+    return false;
+}
+
+/* Sync variables from globals after a command executes. */
+static void sct_sync_vars(void)
+{
+    sct.v_pulses  = (int32_t)rf_raw_count;
+    /* v_decoded / v_code / v_proto updated by RFDECODE/RFLOOP success path
+     * via script_set_decoded() called from rf_raw_report_decode wrapper. */
+}
+
+static void sct_stop(void)
+{
+    if (sct.f) { fclose(sct.f); sct.f = NULL; }
+    sct.active    = false;
+    sct.loop_sp   = 0;
+    sct.skip_depth = 0;
+    sct.if_depth  = 0;
+}
+
+/* Called from the main loop — executes one script line. */
+static void script_tick(void)
+{
+    if (!sct.f) { sct.active = false; return; }
+    if ((int32_t)(xTaskGetTickCount() - sct.resume_at) < 0) return; /* delay active */
+
+    char raw[SCRIPT_LINE_MAX];
+    while (fgets(raw, sizeof(raw), sct.f)) {
+        /* Strip trailing newline/CR */
+        size_t l = strlen(raw);
+        while (l > 0 && (raw[l-1] == '\n' || raw[l-1] == '\r')) raw[--l] = '\0';
+        /* Skip blank lines and comments */
+        const char *p = raw;
+        while (*p == ' ' || *p == '\t') p++;
+        if (!*p || *p == '#') continue;
+
+        /* While skipping (false IF branch), only track IF/ELSE/ENDIF nesting */
+        if (sct.skip_depth > 0) {
+            if (!strncasecmp(p, "IF ", 3)) sct.if_depth++;
+            else if (!strcasecmp(p, "ELSE") && sct.if_depth == 0 && sct.skip_depth == 1) {
+                sct.skip_depth = 0; /* entered else branch */
+            } else if (!strcasecmp(p, "ENDIF")) {
+                if (sct.if_depth > 0) sct.if_depth--;
+                else sct.skip_depth--;
+            }
+            return; /* only one line per tick even when skipping */
+        }
+
+        /* Script-only keywords */
+        if (!strncasecmp(p, "DELAY ", 6)) {
+            uint32_t ms = (uint32_t)atoi(p + 6);
+            sct.resume_at = xTaskGetTickCount() + pdMS_TO_TICKS(ms);
+            return;
+        }
+        if (!strncasecmp(p, "LOOP", 4) && (p[4]==' ' || p[4]=='\0')) {
+            if (sct.loop_sp >= (int)SCRIPT_LOOP_DEPTH) {
+                pager_ble_send("SCRIPT ERR LOOP TOO DEEP\n"); sct_stop(); return;
+            }
+            long pos = ftell(sct.f);
+            uint32_t cnt = (p[4]==' ') ? (uint32_t)atoi(p + 5) : 0;
+            sct.loop_fpos[sct.loop_sp] = pos;
+            sct.loop_rem[sct.loop_sp]  = cnt ? cnt - 1 : 0; /* 0 = infinite */
+            sct.loop_sp++;
+            return;
+        }
+        if (!strcasecmp(p, "ENDLOOP")) {
+            if (sct.loop_sp <= 0) {
+                pager_ble_send("SCRIPT ERR ENDLOOP WITHOUT LOOP\n"); sct_stop(); return;
+            }
+            int top = sct.loop_sp - 1;
+            if (sct.loop_rem[top] == 0 && sct.loop_fpos[top] != 0) {
+                /* Infinite or iteration remaining — seek back */
+                fseek(sct.f, sct.loop_fpos[top], SEEK_SET);
+            } else if (sct.loop_rem[top] > 0) {
+                sct.loop_rem[top]--;
+                fseek(sct.f, sct.loop_fpos[top], SEEK_SET);
+            } else {
+                sct.loop_sp--; /* loop finished */
+            }
+            return;
+        }
+        if (!strncasecmp(p, "IF ", 3)) {
+            bool cond = sct_eval(p + 3);
+            if (!cond) { sct.skip_depth = 1; sct.if_depth = 0; }
+            return;
+        }
+        if (!strcasecmp(p, "ELSE")) {
+            /* We're in a true branch — skip to ENDIF */
+            sct.skip_depth = 1; sct.if_depth = 0;
+            return;
+        }
+        if (!strcasecmp(p, "ENDIF")) {
+            /* Nothing to do (not skipping) */ return;
+        }
+        if (!strcasecmp(p, "STOP")) {
+            pager_ble_send("SCRIPT DONE\n"); sct_stop(); return;
+        }
+        if (!strncasecmp(p, "PRINT ", 6)) {
+            pager_ble_printf("SCRIPT: %s\n", p + 6); return;
+        }
+
+        /* Any other line: substitute variables and dispatch as a BLE command */
+        char expanded[SCRIPT_LINE_MAX];
+        sct_subst(expanded, sizeof(expanded), p);
+        ble_handle_command(expanded);
+        sct_sync_vars();
+        return; /* one command per tick */
+    }
+    /* EOF */
+    pager_ble_send("SCRIPT DONE\n");
+    sct_stop();
+}
+
+#endif /* SCRIPT_ENABLE */
 
 static void ui_draw_rflog(void)
 {
@@ -2454,13 +2903,28 @@ static void ble_handle_command(char *line)
         pager_ble_send("STATUS | HIST [n] | RICS\n"
                        "SEND <ric> <text>\n"
                        "FREQ <MHz> | MYRIC <ric> | FILTER ALL|MY | CLEAR\n"
+                       "SLEEP ON|OFF\n"
+                       "RFPRESET [name]\n"
+                       "RFFAN START|STOP|STATUS [center_MHz] [step_kHz] [BLE]\n"
 #if RF_RAW_ENABLE && BLE_ALLOW_RF_RAW
-                       "RFCAP [ms] [MHz] | RFPLAY [MHz] | RFSEND <MHz> <w,w,...>\n"
+                       "RFCAP [ms] [MHz] | RFPLAY [MHz] [secs] | RFSEND <MHz> <w,w,...>\n"
+                       "RFSTREAM START|STOP [MHz] [SAVE [name]]  -- BLE stream, opt. save .ook\n"
+                       "RFREC START [name] [MHz] | RFREC STOP | RFREC STATUS  -- flash+BLE\n"
+                       "RFWAIT [timeout_s] [cap_ms] [MHz] [SAVE [name]]  -- wait for carrier\n"
+                       "RFLOOP [tries] [cap_ms] [MHz]  -- repeat capture until decode\n"
+                       "RFHUNT START [mins] [min_hits] [cap_ms] [MHz] | STOP | RESULTS | CLEAR\n"
+                       "SCRIPT RUN <name> | LIST | STOP | STATUS  -- .scr files in SPIFFS\n"
+                       "RFBUF [CLEAR|FREQ <MHz>|ADD w,...] | RFSUB\n"
+                       "RFLS | RFSAVE [name] | RFSAVEB [name] | RFLOAD <name> | RFRM <name> | RFGET <name>\n"
+                       "RFSCAN [start_MHz] [stop_MHz] [step_kHz]\n"
 #if RF_PRINCETON_ENABLE
-                       "RFDECODE | RFCODESEND <protocol> <hex> [T us] [repeats] [MHz]\n"
+                       "RFDECODE | RFCODESEND <proto> <hex> [T us] [rpts] [MHz] [secs]\n"
 #endif
 #if RF_LOG_ENABLE && BLE_ALLOW_RF_LOG
                        "RFLOG ON|OFF|STATUS | RFLOGREAD [n] | RFLOGCLEAR\n"
+#if RF_PRINCETON_ENABLE
+                       "RFLOGPLAY [n] [secs]\n"
+#endif
 #endif
 #endif
                        );
@@ -2576,6 +3040,9 @@ static void ble_handle_command(char *line)
 #if RF_PRINCETON_ENABLE
             rf_raw_report_decode();
 #endif
+            /* Auto-save and decode on long captures (> 2 s). */
+            if (ms > 2000U && rf_raw_count > 50U)
+                rf_raw_autosave();
         }
     } else if (!strcmp(line, "RFPLAY")) {
 #if RF_LOG_ENABLE
@@ -2585,21 +3052,49 @@ static void ble_handle_command(char *line)
         }
 #endif
         uint32_t freq_hz = 0;
-        if (args && *args && !parse_frequency(args, &freq_hz)) {
-            pager_ble_send("ERR BAD FREQUENCY\n");
-            return;
+        uint32_t secs = 0;
+        if (args && *args) {
+            char *secs_str = strchr(args, ' ');
+            if (secs_str)
+                *secs_str++ = '\0';
+            if (!parse_frequency(args, &freq_hz)) {
+                /* Not a valid frequency — treat as seconds */
+                if (!parse_u32(args, 60U, &secs)) {
+                    pager_ble_send("ERR USAGE: RFPLAY [MHz] [secs]\n");
+                    return;
+                }
+                freq_hz = 0;
+            } else if (secs_str && *secs_str) {
+                while (*secs_str == ' ') secs_str++;
+                if (*secs_str && !parse_u32(secs_str, 60U, &secs)) {
+                    pager_ble_send("ERR USAGE: RFPLAY [MHz] [secs]\n");
+                    return;
+                }
+            }
         }
         if (!rf_raw_count) {
             pager_ble_send("ERR NO CAPTURE YET\n");
             return;
         }
-        pager_ble_send("PLAYING\n");
+        pager_ble_send(secs ? "PLAYING (REPEAT)\n" : "PLAYING\n");
         rf_raw_begin();
-        esp_err_t err = pager_ook_transmit(cc_dev, PIN_CC1101_GDO0,
-                                           freq_hz ? freq_hz : rf_raw_freq_hz,
-                                           rf_raw_widths, rf_raw_count);
+        uint32_t play_freq = freq_hz ? freq_hz : rf_raw_freq_hz;
+        esp_err_t err = ESP_OK;
+        unsigned play_times = 0;
+        TickType_t play_deadline = secs
+            ? xTaskGetTickCount() + pdMS_TO_TICKS((uint32_t)secs * 1000U) : 0;
+        do {
+            err = pager_ook_transmit(cc_dev, PIN_CC1101_GDO0, play_freq,
+                                     rf_raw_widths, rf_raw_count);
+            play_times++;
+        } while (secs && err == ESP_OK &&
+                 (int32_t)(xTaskGetTickCount() - play_deadline) < 0);
         rf_raw_end();
-        pager_ble_send(err == ESP_OK ? "OK PLAYED\n" : "ERR PLAY FAILED\n");
+        if (err == ESP_OK)
+            pager_ble_printf("OK PLAYED %u TIME%s\n", play_times,
+                             play_times != 1U ? "S" : "");
+        else
+            pager_ble_send("ERR PLAY FAILED\n");
     } else if (!strcmp(line, "RFSEND")) {
 #if RF_LOG_ENABLE
         if (rf_log_active) {
@@ -2625,6 +3120,610 @@ static void ble_handle_command(char *line)
                                            widths, count);
         rf_raw_end();
         pager_ble_send(err == ESP_OK ? "OK SENT\n" : "ERR SEND FAILED\n");
+    } else if (!strcmp(line, "RFSUB")) {
+        /* Export the last capture as a Flipper Sub-GHz .sub file over BLE. */
+        if (!rf_raw_count) {
+            pager_ble_send("ERR NO CAPTURE YET\n");
+            return;
+        }
+        pager_ble_send("Filetype: Flipper SubGhz RAW File\n"
+                       "Version: 1\n");
+        pager_ble_printf("Frequency: %lu\n", (unsigned long)rf_raw_freq_hz);
+        pager_ble_send("Preset: FuriHalSubGhzPresetOok650Async\n"
+                       "Protocol: RAW\n");
+        /* Flipper RAW_Data: space-separated signed integers, positive=carrier on,
+         * negative=carrier off.  Split into chunks to fit BLE notifications. */
+        char sub_line[160];
+        size_t sub_len = 0;
+        for (size_t si = 0; si < rf_raw_count; si++) {
+            int sign = ((si & 1U) == 0U) ? 1 : -1;
+            int sub_n = snprintf(sub_line + sub_len, sizeof(sub_line) - sub_len,
+                                 "%s%d", (si == 0U) ? "RAW_Data: " : " ",
+                                 sign * (int)(uint32_t)rf_raw_widths[si]);
+            if (sub_n < 0 || sub_len + (size_t)sub_n + 20U >= sizeof(sub_line) ||
+                si + 1U == rf_raw_count) {
+                if (si + 1U == rf_raw_count && sub_n > 0)
+                    sub_len += (size_t)sub_n;
+                sub_line[sub_len++] = '\n';
+                sub_line[sub_len] = '\0';
+                pager_ble_send(sub_line);
+                sub_len = 0;
+                if (si + 1U < rf_raw_count)
+                    si--; /* retry this sample on the new line */
+            } else {
+                sub_len += (size_t)sub_n;
+            }
+        }
+    } else if (!strcmp(line, "RFBUF")) {
+        /* Load raw pulse data from the phone into rf_raw_widths so RFPLAY can replay it.
+         * RFBUF CLEAR          — reset the buffer
+         * RFBUF FREQ <MHz>     — set the frequency that will be used on RFPLAY
+         * RFBUF ADD w1,w2,...  — append widths to the buffer */
+        if (!args || !*args) {
+            pager_ble_printf("RFBUF SIZE=%u FREQ=%lu\n",
+                             (unsigned)rf_raw_count, (unsigned long)rf_raw_freq_hz);
+        } else if (!strcasecmp(args, "CLEAR")) {
+            rf_raw_count = 0;
+            rf_raw_freq_hz = radio_frequency_hz;
+            pager_ble_send("OK CLEARED\n");
+        } else if (!strncasecmp(args, "FREQ ", 5)) {
+            uint32_t buf_hz;
+            if (!parse_frequency(args + 5U, &buf_hz)) {
+                pager_ble_send("ERR BAD FREQUENCY\n");
+                return;
+            }
+            rf_raw_freq_hz = buf_hz;
+            pager_ble_printf("OK FREQ %lu\n", (unsigned long)rf_raw_freq_hz);
+        } else if (!strncasecmp(args, "ADD ", 4)) {
+            char *csv = args + 4U;
+            size_t added = 0;
+            if (rf_raw_count >= RF_RAW_MAX_SAMPLES) {
+                pager_ble_send("ERR BUFFER FULL\n");
+            } else if (!parse_width_csv(csv, rf_raw_widths + rf_raw_count,
+                                        RF_RAW_MAX_SAMPLES - rf_raw_count, &added)) {
+                pager_ble_send("ERR PARSE FAILED\n");
+            } else {
+                rf_raw_count += added;
+                pager_ble_printf("OK SIZE=%u\n", (unsigned)rf_raw_count);
+            }
+        } else {
+            pager_ble_send("ERR USAGE: RFBUF [CLEAR|FREQ <MHz>|ADD w,...]\n");
+        }
+    } else if (!strcmp(line, "RFSTREAM")) {
+#if RF_LOG_ENABLE
+        if (rf_log_active) {
+            pager_ble_send("ERR LOGGER IS RUNNING, RFLOG OFF FIRST\n");
+            return;
+        }
+#endif
+        bool stream_on  = args && !strncasecmp(args, "START", 5) &&
+                          (args[5]==' ' || args[5]=='\0');
+        bool stream_off = args && !strcasecmp(args, "STOP");
+        if (!stream_on && !stream_off) {
+            pager_ble_printf("RFSTREAM %s\n", rf_stream_active ? "ON" : "OFF");
+            return;
+        }
+        if (stream_on && !rf_stream_active) {
+            if (rf_rec_active) {
+                pager_ble_send("ERR RFREC ACTIVE, RFREC STOP FIRST\n");
+                return;
+            }
+            /* Parse: RFSTREAM START [MHz] [SAVE [name]] */
+            char sargs[128] = "";
+            if (args[5]==' ') strlcpy(sargs, args + 6, sizeof(sargs));
+            /* Look for SAVE keyword */
+            char *save_p = NULL;
+            {
+                char *sp = sargs;
+                while (*sp) {
+                    if (!strncasecmp(sp, "SAVE", 4) && (sp[4]==' ' || sp[4]=='\0')) {
+                        save_p = sp + 4;
+                        while (*save_p == ' ') save_p++;
+                        *sp = '\0';
+                        break;
+                    }
+                    sp++;
+                }
+            }
+            /* Frequency sits before SAVE (or is the whole arg) */
+            uint32_t stream_freq = 0;
+            char *freq_p = sargs;
+            while (*freq_p == ' ') freq_p++;
+            if (*freq_p) parse_frequency(freq_p, &stream_freq);
+
+#if RF_REC_ENABLE
+            if (save_p) {
+                /* Open .ook file for RFSTREAM+SAVE mode */
+                if (*save_p)
+                    snprintf(rf_rec_fname, sizeof(rf_rec_fname), "%.55s.ook", save_p);
+                else
+                    snprintf(rf_rec_fname, sizeof(rf_rec_fname), "str_%lu.ook",
+                             (unsigned long)(xTaskGetTickCount() / 1000U));
+                char sfull[72];
+                snprintf(sfull, sizeof(sfull), "/spiffs/%.63s", rf_rec_fname);
+                FILE *sf = fopen(sfull, "wb");
+                if (!sf) {
+                    pager_ble_printf("ERR OPEN FAILED %s\n", rf_rec_fname);
+                    return;
+                }
+                const uint8_t sm[4] = {'O','O','K',1};
+                uint32_t shz = stream_freq ? stream_freq : radio_frequency_hz;
+                fwrite(sm, 1, 4, sf);
+                fwrite(&shz, 4, 1, sf);
+                rf_rec_file  = sf;
+                rf_rec_count = 0;
+            }
+#endif
+            rf_raw_count = 0;
+            rf_raw_freq_hz = stream_freq ? stream_freq : radio_frequency_hz;
+            rf_raw_begin();
+            esp_err_t serr = pager_ook_stream_start(cc_dev, PIN_CC1101_GDO0,
+                                                     stream_freq);
+            if (serr != ESP_OK) {
+#if RF_REC_ENABLE
+                if (rf_rec_file) { fclose(rf_rec_file); rf_rec_file = NULL; }
+#endif
+                rf_raw_end();
+                pager_ble_send("ERR STREAM START FAILED\n");
+                return;
+            }
+            rf_stream_active = true;
+#if RF_REC_ENABLE
+            pager_ble_printf("RFSTREAM ON %lu HZ%s\n",
+                             (unsigned long)(stream_freq ? stream_freq : radio_frequency_hz),
+                             rf_rec_file ? " SAVING" : "");
+#else
+            pager_ble_printf("RFSTREAM ON %lu HZ\n",
+                             (unsigned long)(stream_freq ? stream_freq : radio_frequency_hz));
+#endif
+        } else if (stream_off && rf_stream_active) {
+            pager_ook_stream_stop(cc_dev, PIN_CC1101_GDO0);
+            rf_stream_active = false;
+#if RF_REC_ENABLE
+            if (rf_rec_file) {
+                /* Drain remaining ring buffer into file */
+                size_t last_n;
+                while (pager_ook_stream_poll(rf_stream_chunk, RF_STREAM_CHUNK_SIZE,
+                                             &last_n) && last_n > 0) {
+                    fwrite(rf_stream_chunk, 2U, last_n, rf_rec_file);
+                    rf_rec_count += (uint32_t)last_n;
+                }
+                fclose(rf_rec_file);
+                rf_rec_file = NULL;
+                pager_ble_printf("RFSTREAM OFF SAVED %s COUNT=%lu\n",
+                                 rf_rec_fname, (unsigned long)rf_rec_count);
+                rf_rec_count = 0;
+            } else {
+                pager_ble_send("RFSTREAM OFF\n");
+            }
+#else
+            pager_ble_send("RFSTREAM OFF\n");
+#endif
+            rf_raw_end();
+#if RF_PRINCETON_ENABLE
+            if (rf_raw_count > 0U)
+                rf_raw_report_decode();
+            if (rf_raw_count > 50U)
+                rf_raw_autosave();
+#endif
+        } else {
+            pager_ble_printf("RFSTREAM %s\n", rf_stream_active ? "ON" : "OFF");
+        }
+#if RF_REC_ENABLE
+    } else if (!strcmp(line, "RFREC")) {
+        /* Long OOK recording to SPIFFS binary .ook file.
+         * RFREC START [name] [MHz]  — open file and start streaming ISR
+         * RFREC STOP                — drain, close, restore POCSAG RX
+         * RFREC STATUS              — report pulse count so far */
+#if RF_LOG_ENABLE
+        if (rf_log_active) {
+            pager_ble_send("ERR LOGGER IS RUNNING, RFLOG OFF FIRST\n");
+            return;
+        }
+#endif
+        if (!args || !*args || !strcasecmp(args, "STATUS")) {
+            if (rf_rec_active)
+                pager_ble_printf("REC ON %s COUNT=%lu\n", rf_rec_fname,
+                                 (unsigned long)rf_rec_count);
+            else
+                pager_ble_send("REC OFF\n");
+        } else if (!strcasecmp(args, "STOP")) {
+            if (!rf_rec_active) {
+                pager_ble_send("ERR NOT RECORDING\n");
+            } else {
+                size_t last_n;
+                while (pager_ook_stream_poll(rf_stream_chunk, RF_STREAM_CHUNK_SIZE,
+                                             &last_n) && last_n > 0) {
+                    fwrite(rf_stream_chunk, 2U, last_n, rf_rec_file);
+                    rf_rec_count += (uint32_t)last_n;
+                }
+                pager_ook_stream_stop(cc_dev, PIN_CC1101_GDO0);
+                fclose(rf_rec_file);
+                rf_rec_file = NULL;
+                rf_rec_active = false;
+                rf_raw_end();
+                pager_ble_printf("OK REC STOP %s COUNT=%lu\n",
+                                 rf_rec_fname, (unsigned long)rf_rec_count);
+            }
+        } else {
+            /* START [name] [MHz] */
+            if (rf_stream_active) {
+                pager_ble_send("ERR RFSTREAM ACTIVE, STOP FIRST\n");
+                return;
+            }
+            if (rf_rec_active) {
+                pager_ble_send("ERR ALREADY RECORDING, RFREC STOP FIRST\n");
+                return;
+            }
+            /* Skip leading "START" keyword if present */
+            char *p = args;
+            if (!strncasecmp(p, "START", 5) && (p[5]==' ' || p[5]=='\0'))
+                p += 5;
+            while (*p == ' ') p++;
+
+            /* Parse: optional trailing frequency token */
+            char name_buf[48] = "";
+            uint32_t rec_freq = 0;
+            char *last_sp = strrchr(p, ' ');
+            if (last_sp) {
+                uint32_t f;
+                if (parse_frequency(last_sp + 1, &f)) {
+                    rec_freq = f;
+                    size_t nlen = (size_t)(last_sp - p);
+                    if (nlen >= sizeof(name_buf)) nlen = sizeof(name_buf) - 1;
+                    memcpy(name_buf, p, nlen);
+                    name_buf[nlen] = '\0';
+                } else {
+                    strlcpy(name_buf, p, sizeof(name_buf));
+                }
+            } else if (*p) {
+                uint32_t f;
+                if (parse_frequency(p, &f))
+                    rec_freq = f;
+                else
+                    strlcpy(name_buf, p, sizeof(name_buf));
+            }
+
+            if (name_buf[0])
+                snprintf(rf_rec_fname, sizeof(rf_rec_fname), "%.55s.ook", name_buf);
+            else
+                snprintf(rf_rec_fname, sizeof(rf_rec_fname), "rec_%lu.ook",
+                         (unsigned long)(xTaskGetTickCount() / 1000U));
+
+            char full_path[72];
+            snprintf(full_path, sizeof(full_path), "/spiffs/%.63s", rf_rec_fname);
+            FILE *rf = fopen(full_path, "wb");
+            if (!rf) {
+                pager_ble_printf("ERR OPEN FAILED %s\n", rf_rec_fname);
+                return;
+            }
+            const uint8_t ook_magic[4] = {'O','O','K',1};
+            uint32_t hdr_freq = rec_freq ? rec_freq : radio_frequency_hz;
+            fwrite(ook_magic, 1, 4, rf);
+            fwrite(&hdr_freq, 4, 1, rf);
+
+            rf_raw_begin();
+            esp_err_t rec_err = pager_ook_stream_start(cc_dev, PIN_CC1101_GDO0, rec_freq);
+            if (rec_err != ESP_OK) {
+                fclose(rf);
+                remove(full_path);
+                rf_raw_end();
+                pager_ble_send("ERR STREAM START FAILED\n");
+                return;
+            }
+            rf_rec_file = rf;
+            rf_rec_count = 0;
+            rf_rec_active = true;
+            pager_ble_printf("OK REC START %s %lu HZ\n",
+                             rf_rec_fname, (unsigned long)hdr_freq);
+        }
+#endif /* RF_REC_ENABLE */
+    } else if (!strcmp(line, "RFWAIT")) {
+        /* Wait for OOK carrier, then capture.
+         * RFWAIT [timeout_s] [capture_ms] [MHz] [SAVE [name]]
+         * Defaults: timeout=10 s, capture=1000 ms, current freq.
+         * Sets up OOK RX, polls GDO0 for signal, then captures (RFREC if
+         * SAVE given, RFCAP otherwise).  While waiting, 'RFS WAIT ...' lines
+         * report RSSI every second so the phone can show a live bar. */
+#if RF_LOG_ENABLE
+        if (rf_log_active) { pager_ble_send("ERR LOGGER IS RUNNING\n"); return; }
+#endif
+        if (rf_stream_active || rf_rec_active) {
+            pager_ble_send("ERR STREAM/REC ACTIVE\n"); return;
+        }
+        /* Parse args: [timeout_s] [capture_ms] [MHz] [SAVE [name]] */
+        uint32_t wait_timeout_s = 10;
+        uint32_t wait_cap_ms    = 1000;
+        uint32_t wait_freq      = 0;
+        char     wait_save_name[64] = "";
+        bool     wait_save = false;
+        if (args && *args) {
+            char wa[256] = "";
+            strlcpy(wa, args, sizeof(wa));
+            /* Strip SAVE [name] */
+            char *sp = wa;
+            while (*sp) {
+                if (!strncasecmp(sp, "SAVE", 4) && (sp[4]==' '||sp[4]=='\0')) {
+                    wait_save = true;
+                    char *np = sp + 4;
+                    while (*np == ' ') np++;
+                    strlcpy(wait_save_name, np, sizeof(wait_save_name));
+                    *sp = '\0';
+                    break;
+                }
+                sp++;
+            }
+            /* Remaining tokens: up to 3 numbers */
+            uint32_t v[3] = {0,0,0}; int vi = 0;
+            char *tok = strtok(wa, " ");
+            while (tok && vi < 3) {
+                uint32_t f;
+                if (parse_frequency(tok, &f)) { wait_freq = f; }
+                else { uint32_t n; if (parse_u32(tok, 60000U, &n)) v[vi++] = n; }
+                tok = strtok(NULL, " ");
+            }
+            if (v[0]) wait_timeout_s = v[0];
+            if (v[1]) wait_cap_ms    = v[1];
+            if (wait_cap_ms > RF_RAW_CAPTURE_MAX_MS) wait_cap_ms = RF_RAW_CAPTURE_MAX_MS;
+        }
+        /* Stop POCSAG sampler while we listen for OOK carrier.
+         * CC1101 stays in 2-FSK RX; we read PKTSTATUS.CS (bit 6 of 0x38)
+         * which asserts when RSSI exceeds the carrier-sense threshold.
+         * Tuning to wait_freq lets us detect OOK on a different channel. */
+        rf_raw_begin();
+        if (wait_freq) cc1101_set_frequency(wait_freq);
+        pager_ble_printf("RFWAIT LISTEN %lus AT %lu HZ\n",
+                         (unsigned long)wait_timeout_s,
+                         (unsigned long)(wait_freq ? wait_freq : radio_frequency_hz));
+        bool found = false;
+        TickType_t deadline = xTaskGetTickCount() + pdMS_TO_TICKS(wait_timeout_s * 1000U);
+        TickType_t last_rssi_tick = xTaskGetTickCount();
+        while ((int32_t)(xTaskGetTickCount() - deadline) < 0) {
+            /* PKTSTATUS bit 6 = CS (carrier sense above threshold) */
+            if (cc_read_status(0x38) & 0x40U) { found = true; break; }
+            if ((uint32_t)(xTaskGetTickCount() - last_rssi_tick) >= pdMS_TO_TICKS(1000)) {
+                uint8_t raw = cc_read_status(0x34);
+                int dbm = (raw >= 128 ? (int)raw - 256 : (int)raw) / 2 - RSSI_OFFSET_DBM;
+                pager_ble_printf("RFS WAIT RSSI=%d\n", dbm);
+                last_rssi_tick = xTaskGetTickCount();
+            }
+            vTaskDelay(pdMS_TO_TICKS(5));
+        }
+        if (!found) {
+            if (wait_freq) cc1101_set_frequency(radio_frequency_hz);
+            rf_raw_end();
+            pager_ble_send("RFWAIT TIMEOUT\n");
+        } else {
+            /* Restore POCSAG freq so pager_ook_capture/stream_start save_regs captures
+         * the correct POCSAG freq to restore on return. */
+        if (wait_freq) cc1101_set_frequency(radio_frequency_hz);
+        pager_ble_send("RFWAIT SIGNAL\n");
+#if RF_REC_ENABLE
+            if (wait_save) {
+                /* Long recording to SPIFFS — stays in rf_rec_active until RFREC STOP */
+                if (*wait_save_name)
+                    snprintf(rf_rec_fname, sizeof(rf_rec_fname), "%.55s.ook", wait_save_name);
+                else
+                    snprintf(rf_rec_fname, sizeof(rf_rec_fname), "wait_%lu.ook",
+                             (unsigned long)(xTaskGetTickCount() / 1000U));
+                char wfp[72];
+                snprintf(wfp, sizeof(wfp), "/spiffs/%.63s", rf_rec_fname);
+                FILE *wf = fopen(wfp, "wb");
+                if (!wf) {
+                    rf_raw_end();
+                    pager_ble_printf("ERR OPEN FAILED %s\n", rf_rec_fname);
+                } else {
+                    const uint8_t wm[4] = {'O','O','K',1};
+                    uint32_t whz = wait_freq ? wait_freq : radio_frequency_hz;
+                    fwrite(wm, 1, 4, wf);
+                    fwrite(&whz, 4, 1, wf);
+                    rf_raw_count = 0;
+                    /* Pass wait_freq so pager_ook.c tunes CC1101 to it */
+                    esp_err_t we = pager_ook_stream_start(cc_dev, PIN_CC1101_GDO0, whz);
+                    if (we != ESP_OK) {
+                        fclose(wf); remove(wfp); rf_raw_end();
+                        pager_ble_send("ERR STREAM START FAILED\n");
+                    } else {
+                        rf_rec_file = wf; rf_rec_count = 0; rf_rec_active = true;
+                        pager_ble_printf("OK REC START %s\n", rf_rec_fname);
+                    }
+                }
+            } else
+#endif
+            {
+                /* Short RAM capture; pass explicit freq so capture runs on-channel */
+                if (wait_cap_ms == 0) wait_cap_ms = RF_RAW_CAPTURE_DEFAULT_MS;
+                rf_raw_count = 0;
+                rf_raw_freq_hz = wait_freq ? wait_freq : radio_frequency_hz;
+                esp_err_t ce = pager_ook_capture(cc_dev, PIN_CC1101_GDO0,
+                                                  rf_raw_freq_hz,
+                                                  wait_cap_ms,
+                                                  rf_raw_widths,
+                                                  RF_RAW_MAX_SAMPLES,
+                                                  &rf_raw_count);
+                rf_raw_end();
+                if (ce != ESP_OK) {
+                    pager_ble_send("ERR CAPTURE FAILED\n");
+                } else {
+                    pager_ble_printf("OK CAPTURED %u PULSES\n",
+                                     (unsigned)rf_raw_count);
+#if RF_PRINCETON_ENABLE
+                    if (rf_raw_count > 0U) rf_raw_report_decode();
+                    if (rf_raw_count > 50U) rf_raw_autosave();
+#endif
+                }
+            }
+        }
+    } else if (!strcmp(line, "RFLOOP")) {
+        /* Repeatedly capture until a known protocol decodes or max tries reached.
+         * RFLOOP [tries] [capture_ms] [MHz]
+         * Defaults: tries=10, capture=500 ms. Reports each attempt. */
+#if RF_PRINCETON_ENABLE
+#if RF_LOG_ENABLE
+        if (rf_log_active) { pager_ble_send("ERR LOGGER IS RUNNING\n"); return; }
+#endif
+        if (rf_stream_active || rf_rec_active) {
+            pager_ble_send("ERR STREAM/REC ACTIVE\n"); return;
+        }
+        uint32_t loop_tries   = 10;
+        uint32_t loop_cap_ms  = 500;
+        uint32_t loop_freq    = 0;
+        if (args && *args) {
+            uint32_t v0, v1; uint32_t lf = 0;
+            char la[128] = ""; strlcpy(la, args, sizeof(la));
+            char *t0 = strtok(la, " ");
+            char *t1 = t0 ? strtok(NULL, " ") : NULL;
+            char *t2 = t1 ? strtok(NULL, " ") : NULL;
+            if (t0) { if (parse_frequency(t0,&lf)) loop_freq=lf; else if (parse_u32(t0,100,&v0)) loop_tries=v0; }
+            if (t1) { if (parse_frequency(t1,&lf)) loop_freq=lf; else if (parse_u32(t1,RF_RAW_CAPTURE_MAX_MS,&v1)) loop_cap_ms=v1; }
+            if (t2 && parse_frequency(t2,&lf)) loop_freq=lf;
+        }
+        if (loop_cap_ms < 50) loop_cap_ms = 50;
+        pager_ble_printf("RFLOOP TRIES=%lu CAP=%lu MS\n",
+                         (unsigned long)loop_tries, (unsigned long)loop_cap_ms);
+        bool decoded = false;
+        for (uint32_t attempt = 1; attempt <= loop_tries && !decoded; attempt++) {
+            rf_raw_count = 0;
+            rf_raw_freq_hz = loop_freq ? loop_freq : radio_frequency_hz;
+            rf_raw_begin();
+            esp_err_t le = pager_ook_capture(cc_dev, PIN_CC1101_GDO0,
+                                              loop_freq, loop_cap_ms,
+                                              rf_raw_widths,
+                                              RF_RAW_MAX_SAMPLES,
+                                              &rf_raw_count);
+            rf_raw_end();
+            if (le != ESP_OK) { pager_ble_printf("RFLOOP ERR #%lu\n", (unsigned long)attempt); continue; }
+            pager_ble_printf("RFLOOP #%lu PULSES=%u\n", (unsigned long)attempt, (unsigned)rf_raw_count);
+            if (rf_raw_count > 0U) {
+                pager_rfcode_match_t m;
+                bool got = pager_rfcode_decode(rf_raw_widths, rf_raw_count, &m);
+#if RF_MANCHESTER_ENABLE
+                if (!got) {
+                    pager_rfcode_match_t mm;
+                    if (pager_manchester_decode(rf_raw_widths, rf_raw_count, &mm)) {
+                        got = true;
+                        m = mm;
+                    }
+                }
+#endif
+                if (got) {
+                    pager_ble_printf("RFDEC %s CODE=%06lX T=%luus REP=%u\n",
+                                     m.name, (unsigned long)m.code,
+                                     (unsigned long)m.pulse_us, m.repeats);
+                    rf_raw_autosave();
+                    decoded = true;
+                }
+            }
+            vTaskDelay(pdMS_TO_TICKS(50));
+        }
+        if (!decoded) pager_ble_send("RFLOOP NO DECODE\n");
+#else
+        pager_ble_send("ERR RFPRINCETON DISABLED\n");
+#endif
+
+#if RF_HUNT_ENABLE && RF_PRINCETON_ENABLE && RF_RAW_ENABLE
+    } else if (!strcmp(line, "RFHUNT")) {
+        /* Noise-filtered long-run passive collection.
+         * RFHUNT START [mins] [min_hits] [cap_ms] [MHz]
+         * RFHUNT STOP | STATUS | RESULTS | CLEAR */
+#if RF_LOG_ENABLE
+        if (rf_log_active) { pager_ble_send("ERR LOGGER IS RUNNING\n"); return; }
+#endif
+        if (!args || !*args || !strcasecmp(args, "STATUS")) {
+            if (rf_hunt_active)
+                pager_ble_printf("RFHUNT ON CODES=%lu MIN_HITS=%lu\n",
+                                 (unsigned long)rf_hunt_count,
+                                 (unsigned long)rf_hunt_min_hits);
+            else
+                pager_ble_printf("RFHUNT OFF CODES=%lu\n", (unsigned long)rf_hunt_count);
+        } else if (!strcasecmp(args, "STOP")) {
+            if (!rf_hunt_active) { pager_ble_send("ERR NOT RUNNING\n"); return; }
+            rf_hunt_active = false;
+            rf_raw_end();
+            rf_hunt_print_results();
+        } else if (!strcasecmp(args, "RESULTS")) {
+            rf_hunt_print_results();
+        } else if (!strcasecmp(args, "CLEAR")) {
+            if (rf_hunt_active) { pager_ble_send("ERR RUNNING, STOP FIRST\n"); return; }
+            memset(rf_hunt_table, 0, sizeof(rf_hunt_table));
+            rf_hunt_count = 0;
+            pager_ble_send("OK HUNT CLEARED\n");
+        } else {
+            /* START [mins] [min_hits] [cap_ms] [MHz] */
+            if (rf_stream_active || rf_rec_active || rf_hunt_active) {
+                pager_ble_send("ERR STREAM/REC/HUNT ACTIVE\n"); return;
+            }
+            char ha[128] = ""; strlcpy(ha, args, sizeof(ha));
+            if (!strncasecmp(ha, "START", 5)) memmove(ha, ha+5, strlen(ha+5)+1);
+            uint32_t hv[3] = {0,0,0}; int hvi = 0; uint32_t hfreq = 0;
+            char *tok = strtok(ha, " ");
+            while (tok && hvi < 3) {
+                uint32_t f;
+                if (parse_frequency(tok, &f)) hfreq = f;
+                else { uint32_t n; if (parse_u32(tok, 1440, &n)) hv[hvi++] = n; }
+                tok = strtok(NULL, " ");
+            }
+            uint32_t mins     = hv[0] ? hv[0] : 0;      /* 0 = run until STOP */
+            uint32_t minhits  = hv[1] ? hv[1] : 2;
+            uint32_t capms    = hv[2] ? hv[2] : RFHUNT_DEFAULT_CAP_MS;
+            if (capms < 50) capms = 50;
+            if (hfreq) cc1101_set_frequency(hfreq);
+            memset(rf_hunt_table, 0, sizeof(rf_hunt_table));
+            rf_hunt_count = 0;
+            rf_hunt_min_hits = minhits;
+            rf_hunt_cap_ms   = capms;
+            rf_hunt_end_tick = mins ? xTaskGetTickCount() + pdMS_TO_TICKS(mins * 60000UL) : 0;
+            rf_raw_begin();
+            rf_hunt_active = true;
+            pager_ble_printf("RFHUNT START MINS=%lu MIN_HITS=%lu CAP=%lu MS\n",
+                             (unsigned long)mins, (unsigned long)minhits,
+                             (unsigned long)capms);
+        }
+#endif /* RF_HUNT_ENABLE */
+
+#if SCRIPT_ENABLE
+    } else if (!strcmp(line, "SCRIPT")) {
+        /* SCRIPT LIST | RUN <name> | STOP | STATUS */
+        if (!args || !*args || !strcasecmp(args, "STATUS")) {
+            if (sct.active)
+                pager_ble_send("SCRIPT RUNNING\n");
+            else
+                pager_ble_send("SCRIPT IDLE\n");
+        } else if (!strcasecmp(args, "STOP")) {
+            if (!sct.active) { pager_ble_send("ERR NO SCRIPT\n"); return; }
+            sct_stop();
+            pager_ble_send("SCRIPT STOPPED\n");
+        } else if (!strcasecmp(args, "LIST")) {
+            DIR *d = opendir("/spiffs");
+            if (!d) { pager_ble_send("ERR SPIFFS\n"); return; }
+            struct dirent *de;
+            while ((de = readdir(d))) {
+                size_t nl = strlen(de->d_name);
+                if (nl > 4 && !strcmp(de->d_name + nl - 4, ".scr"))
+                    pager_ble_printf("%s\n", de->d_name);
+            }
+            closedir(d);
+        } else {
+            /* RUN <name> */
+            if (sct.active) { pager_ble_send("ERR SCRIPT ALREADY RUNNING\n"); return; }
+            char *name = args;
+            if (!strncasecmp(name, "RUN ", 4)) name += 4;
+            while (*name == ' ') name++;
+            char spath[72];
+            if (strstr(name, ".scr"))
+                snprintf(spath, sizeof(spath), "/spiffs/%.63s", name);
+            else
+                snprintf(spath, sizeof(spath), "/spiffs/%.59s.scr", name);
+            FILE *sf = fopen(spath, "r");
+            if (!sf) { pager_ble_printf("ERR NOT FOUND %s\n", name); return; }
+            memset(&sct, 0, sizeof(sct));
+            sct.f      = sf;
+            sct.active = true;
+            sct.resume_at = xTaskGetTickCount();
+            pager_ble_printf("SCRIPT START %s\n", name);
+        }
+#endif /* SCRIPT_ENABLE */
+
 #if RF_PRINCETON_ENABLE
     } else if (!strcmp(line, "RFDECODE")) {
 #if RF_LOG_ENABLE
@@ -2661,6 +3760,7 @@ static void ble_handle_command(char *line)
         uint32_t pulse_us = RF_PRINCETON_DEFAULT_PULSE_US;
         uint32_t repeats = RF_PRINCETON_DEFAULT_REPEATS;
         uint32_t freq_hz = 0;
+        uint32_t secs = 0;
         char *tok = rest;
         for (int field = 0; tok && *tok; field++) {
             char *next = strchr(tok, ' ');
@@ -2668,9 +3768,10 @@ static void ble_handle_command(char *line)
                 *next++ = '\0';
             bool ok = (field == 0) ? parse_u32(tok, 0xFFFFU, &pulse_us) :
                       (field == 1) ? parse_u32(tok, RF_PRINCETON_MAX_REPEATS, &repeats) :
-                      (field == 2) ? parse_frequency(tok, &freq_hz) : false;
-            if (!ok || field > 2) {
-                pager_ble_send("ERR USAGE: RFCODESEND <protocol> <hex> [T us] [repeats] [MHz]\n");
+                      (field == 2) ? parse_frequency(tok, &freq_hz) :
+                      (field == 3) ? parse_u32(tok, 60U, &secs) : false;
+            if (!ok || field > 3) {
+                pager_ble_send("ERR USAGE: RFCODESEND <protocol> <hex> [T us] [repeats] [MHz] [secs]\n");
                 return;
             }
             tok = next;
@@ -2679,7 +3780,7 @@ static void ble_handle_command(char *line)
             pulse_us = RF_PRINCETON_DEFAULT_PULSE_US;
         if (!repeats)
             repeats = RF_PRINCETON_DEFAULT_REPEATS;
-        static uint16_t code_widths[RF_PRINCETON_MAX_REPEATS * 50U];
+        static uint16_t code_widths[RF_PRINCETON_MAX_REPEATS * 70U]; /* 70 ≥ 2+33*2 for any protocol */
         size_t count = pager_rfcode_encode(protocol_name, code, pulse_us, repeats,
                                            code_widths,
                                            sizeof(code_widths) /
@@ -2689,12 +3790,24 @@ static void ble_handle_command(char *line)
                              pager_rfcode_protocol_names());
             return;
         }
-        pager_ble_send("SENDING\n");
+        pager_ble_send(secs ? "SENDING (REPEAT)\n" : "SENDING\n");
         rf_raw_begin();
-        esp_err_t err = pager_ook_transmit(cc_dev, PIN_CC1101_GDO0, freq_hz,
-                                           code_widths, count);
+        esp_err_t err = ESP_OK;
+        unsigned code_times = 0;
+        TickType_t code_deadline = secs
+            ? xTaskGetTickCount() + pdMS_TO_TICKS((uint32_t)secs * 1000U) : 0;
+        do {
+            err = pager_ook_transmit(cc_dev, PIN_CC1101_GDO0, freq_hz,
+                                     code_widths, count);
+            code_times++;
+        } while (secs && err == ESP_OK &&
+                 (int32_t)(xTaskGetTickCount() - code_deadline) < 0);
         rf_raw_end();
-        pager_ble_send(err == ESP_OK ? "OK SENT\n" : "ERR SEND FAILED\n");
+        if (err == ESP_OK)
+            pager_ble_printf("OK SENT %u TIME%s\n", code_times,
+                             code_times != 1U ? "S" : "");
+        else
+            pager_ble_send("ERR SEND FAILED\n");
 #endif /* RF_PRINCETON_ENABLE */
 #if RF_LOG_ENABLE && BLE_ALLOW_RF_LOG
     } else if (!strcmp(line, "RFLOG")) {
@@ -2733,8 +3846,336 @@ static void ble_handle_command(char *line)
         rf_log_head = 0;
         rf_log_save();
         pager_ble_send("OK LOG CLEARED\n");
+#if RF_PRINCETON_ENABLE
+    } else if (!strcmp(line, "RFLOGPLAY")) {
+        if (rf_log_active) {
+            pager_ble_send("ERR LOGGER RUNNING, RFLOG OFF FIRST\n");
+            return;
+        }
+        if (!rf_log_count) {
+            pager_ble_send("ERR LOG EMPTY\n");
+            return;
+        }
+        char *secs_str = args ? strchr(args, ' ') : NULL;
+        if (secs_str)
+            *secs_str++ = '\0';
+        uint32_t log_n = 0, log_secs = 0;
+        if (args && *args && !parse_u32(args, (uint32_t)(rf_log_count - 1U), &log_n)) {
+            pager_ble_send("ERR USAGE: RFLOGPLAY [n] [secs]\n");
+            return;
+        }
+        if (secs_str && *secs_str) {
+            while (*secs_str == ' ') secs_str++;
+            if (*secs_str && !parse_u32(secs_str, 60U, &log_secs)) {
+                pager_ble_send("ERR USAGE: RFLOGPLAY [n] [secs]\n");
+                return;
+            }
+        }
+        rf_log_entry_t *lpe = rf_log_at_age((unsigned)log_n);
+        if (!lpe) { pager_ble_send("ERR NO SUCH ENTRY\n"); return; }
+        static uint16_t logplay_widths[RF_PRINCETON_MAX_REPEATS * 50U];
+        size_t lp_count = pager_rfcode_encode(lpe->protocol, lpe->code, lpe->pulse_us,
+                                              RF_PRINCETON_DEFAULT_REPEATS,
+                                              logplay_widths,
+                                              sizeof(logplay_widths) /
+                                              sizeof(logplay_widths[0]));
+        if (!lp_count) { pager_ble_send("ERR ENCODE FAILED\n"); return; }
+        pager_ble_printf("PLAYING %s %06lX\n", lpe->protocol, (unsigned long)lpe->code);
+        rf_raw_begin();
+        esp_err_t lp_err = ESP_OK;
+        unsigned lp_times = 0;
+        TickType_t lp_deadline = log_secs
+            ? xTaskGetTickCount() + pdMS_TO_TICKS((uint32_t)log_secs * 1000U) : 0;
+        do {
+            lp_err = pager_ook_transmit(cc_dev, PIN_CC1101_GDO0, lpe->freq_hz,
+                                        logplay_widths, lp_count);
+            lp_times++;
+        } while (log_secs && lp_err == ESP_OK &&
+                 (int32_t)(xTaskGetTickCount() - lp_deadline) < 0);
+        rf_raw_end();
+        if (lp_err == ESP_OK)
+            pager_ble_printf("OK PLAYED %u TIME%s\n", lp_times,
+                             lp_times != 1U ? "S" : "");
+        else
+            pager_ble_send("ERR PLAY FAILED\n");
+#endif /* RF_PRINCETON_ENABLE */
 #endif /* RF_LOG_ENABLE && BLE_ALLOW_RF_LOG */
+
+    /* ---- SPIFFS-backed .sub file management (always inside RF_RAW guard) ---- */
+
+    } else if (!strcmp(line, "RFLS")) {
+        /* List all files stored in SPIFFS with sizes. */
+        DIR *d = opendir("/spiffs");
+        if (!d) { pager_ble_send("ERR NO FS\n"); return; }
+        struct dirent *de;
+        unsigned count = 0;
+        while ((de = readdir(d)) != NULL) {
+            char fpath[272]; /* "/spiffs/" (8) + NAME_MAX (255) + NUL */
+            struct stat st;
+            snprintf(fpath, sizeof(fpath), "/spiffs/%s", de->d_name);
+            if (stat(fpath, &st) == 0)
+                pager_ble_printf("%s %ld\n", de->d_name, (long)st.st_size);
+            else
+                pager_ble_printf("%s\n", de->d_name);
+            count++;
+        }
+        closedir(d);
+        pager_ble_printf("OK %u FILES\n", count);
+
+    } else if (!strcmp(line, "RFSAVE")) {
+        /* Save current rf_raw_widths to SPIFFS as a Flipper .sub file.
+         * RFSAVE [name]  — name without extension; auto-generated if omitted. */
+        if (!rf_raw_count) { pager_ble_send("ERR NO CAPTURE\n"); return; }
+        char fname[72];
+        if (args && *args)
+            snprintf(fname, sizeof(fname), "/spiffs/%.55s.sub", args);
+        else
+            snprintf(fname, sizeof(fname), "/spiffs/cap_%lu.sub",
+                     (unsigned long)(xTaskGetTickCount() / 1000U));
+        FILE *f = fopen(fname, "w");
+        if (!f) { pager_ble_printf("ERR OPEN FAILED %s\n", fname); return; }
+        fprintf(f, "Filetype: Flipper SubGhz RAW File\nVersion: 1\n");
+        fprintf(f, "Frequency: %lu\n", (unsigned long)rf_raw_freq_hz);
+        fprintf(f, "Preset: FuriHalSubGhzPresetOok650Async\nProtocol: RAW\n");
+        for (size_t si = 0; si < rf_raw_count; ) {
+            fputs("RAW_Data:", f);
+            for (unsigned col = 0; col < 80U && si < rf_raw_count; col++, si++) {
+                int sign = ((si & 1U) == 0U) ? 1 : -1;
+                fprintf(f, " %d", sign * (int)(uint32_t)rf_raw_widths[si]);
+            }
+            fputc('\n', f);
+        }
+        fclose(f);
+        pager_ble_printf("OK SAVED %s (%u pulses)\n",
+                         fname + 8U /* skip "/spiffs/" */, (unsigned)rf_raw_count);
+
+    } else if (!strcmp(line, "RFSAVEB")) {
+        /* Save current rf_raw_widths as compact binary .ook (3× smaller than .sub). */
+        if (!rf_raw_count) { pager_ble_send("ERR NO CAPTURE\n"); return; }
+        char fname[72];
+        if (args && *args)
+            snprintf(fname, sizeof(fname), "/spiffs/%.55s.ook", args);
+        else
+            snprintf(fname, sizeof(fname), "/spiffs/cap_%lu.ook",
+                     (unsigned long)(xTaskGetTickCount() / 1000U));
+        if (ook_bin_save(fname, rf_raw_widths, rf_raw_count, rf_raw_freq_hz))
+            pager_ble_printf("OK SAVED %s (%u pulses)\n",
+                             fname + 8U, (unsigned)rf_raw_count);
+        else
+            pager_ble_printf("ERR OPEN FAILED %s\n", fname + 8U);
+
+    } else if (!strcmp(line, "RFLOAD")) {
+        /* Load a file from SPIFFS into rf_raw_widths for RFPLAY.
+         * Auto-detects binary .ook (magic "OOK\x01") or Flipper .sub text. */
+        if (!args || !*args) { pager_ble_send("ERR USAGE: RFLOAD <name>\n"); return; }
+        char fname[64];
+        snprintf(fname, sizeof(fname), "/spiffs/%.55s", args);
+        /* Try binary .ook first */
+        {
+            size_t bin_n = 0;
+            uint32_t bin_freq = 0;
+            if (ook_bin_load(fname, rf_raw_widths, RF_RAW_MAX_SAMPLES, &bin_n, &bin_freq)) {
+                rf_raw_count = bin_n;
+                rf_raw_freq_hz = bin_freq;
+                pager_ble_printf("OK LOADED %s (%u pulses, %lu Hz)\n",
+                                 args, (unsigned)rf_raw_count, (unsigned long)rf_raw_freq_hz);
+                goto rfload_done;
+            }
+        }
+        /* Fallback: Flipper .sub text */
+        {
+            FILE *f = fopen(fname, "r");
+            if (!f) { pager_ble_printf("ERR NOT FOUND: %s\n", args); return; }
+            char fline[256];
+            size_t loaded = 0;
+            uint32_t sub_freq = radio_frequency_hz;
+            while (fgets(fline, sizeof(fline), f)) {
+                if (!strncmp(fline, "Frequency:", 10))
+                    sub_freq = (uint32_t)strtoul(fline + 10, NULL, 10);
+                if (!strncmp(fline, "RAW_Data:", 9)) {
+                    char *p = fline + 9;
+                    while (*p && loaded < RF_RAW_MAX_SAMPLES) {
+                        while (*p == ' ' || *p == '\t') p++;
+                        if (!*p || *p == '\r' || *p == '\n') break;
+                        long v = strtol(p, &p, 10);
+                        if (v != 0 && loaded < RF_RAW_MAX_SAMPLES)
+                            rf_raw_widths[loaded++] = (uint16_t)
+                                (v < 0 ? (-v > 0xFFFFU ? 0xFFFFU : (uint16_t)-v)
+                                       : (v  > 0xFFFFU ? 0xFFFFU : (uint16_t)v));
+                    }
+                }
+            }
+            fclose(f);
+            rf_raw_count = loaded;
+            rf_raw_freq_hz = sub_freq;
+            pager_ble_printf("OK LOADED %s (%u pulses, %lu Hz)\n",
+                             args, (unsigned)rf_raw_count, (unsigned long)rf_raw_freq_hz);
+        }
+        rfload_done:;
+
+    } else if (!strcmp(line, "RFRM")) {
+        /* Delete a .sub file from SPIFFS. */
+        if (!args || !*args) { pager_ble_send("ERR USAGE: RFRM <name>\n"); return; }
+        char fname[64];
+        snprintf(fname, sizeof(fname), "/spiffs/%.55s", args);
+        if (remove(fname) == 0)
+            pager_ble_printf("OK DELETED %s\n", args);
+        else
+            pager_ble_printf("ERR NOT FOUND: %s\n", args);
+
+    } else if (!strcmp(line, "RFGET")) {
+        /* Stream a .sub file from SPIFFS to the phone over BLE. */
+        if (!args || !*args) { pager_ble_send("ERR USAGE: RFGET <name>\n"); return; }
+        char fname[64];
+        snprintf(fname, sizeof(fname), "/spiffs/%.55s", args);
+        FILE *f = fopen(fname, "r");
+        if (!f) { pager_ble_printf("ERR NOT FOUND: %s\n", args); return; }
+        pager_ble_printf("SUBFILE START %s\n", args);
+        char fline[256];
+        unsigned get_line_n = 0;
+        while (fgets(fline, sizeof(fline), f)) {
+            pager_ble_send(fline);
+            if (++get_line_n % 8U == 0U)
+                vTaskDelay(1); /* yield every 8 lines to keep BLE stack healthy */
+        }
+        fclose(f);
+        pager_ble_send("SUBFILE END\n");
+
+    } else if (!strcmp(line, "RFSCAN")) {
+        /* Sweep a frequency range measuring RSSI at each step.
+         * RFSCAN [start_MHz] [stop_MHz] [step_kHz]
+         * Default: 433.0 – 434.0 MHz in 50 kHz steps. */
+        uint32_t scan_start = 433000000U, scan_stop = 434000000U, scan_step = 50000U;
+        if (args && *args) {
+            char a1[32] = {0}, a2[32] = {0}, a3[32] = {0};
+            sscanf(args, "%31s %31s %31s", a1, a2, a3);
+            if (*a1) parse_frequency(a1, &scan_start);
+            if (*a2) parse_frequency(a2, &scan_stop);
+            if (*a3) {
+                uint32_t step_khz;
+                if (parse_u32(a3, 10000U, &step_khz))
+                    scan_step = step_khz * 1000U;
+            }
+        }
+        if (scan_start >= scan_stop || scan_step == 0U) {
+            pager_ble_send("ERR BAD RANGE\n");
+            return;
+        }
+        pager_ble_printf("SCAN %lu-%lu step %lu Hz\n",
+                         (unsigned long)scan_start, (unsigned long)scan_stop,
+                         (unsigned long)scan_step);
+        cc_strobe(0x36); /* SIDLE before frequency changes */
+        for (uint32_t f = scan_start; f <= scan_stop; f += scan_step) {
+            cc_strobe(0x36); /* SIDLE */
+            cc1101_set_frequency(f);
+            cc_strobe(0x34); /* SRX */
+            vTaskDelay(pdMS_TO_TICKS(5)); /* AGC settle ~2 ms */
+            uint8_t raw = cc_read_status(0x34); /* RSSI */
+            int rssi_dbm = (raw >= 128 ? (int)raw - 256 : (int)raw) / 2 - RSSI_OFFSET_DBM;
+            pager_ble_printf("%.3f %d\n", (double)f / 1e6, rssi_dbm);
+            vTaskDelay(pdMS_TO_TICKS(2)); /* yield to BLE stack */
+        }
+        /* Restore original frequency and RX mode. */
+        cc_strobe(0x36);
+        cc1101_set_frequency(radio_frequency_hz);
+        cc_strobe(0x34);
+        pager_ble_send("SCAN DONE\n");
+
 #endif /* RF_RAW_ENABLE && BLE_ALLOW_RF_RAW */
+    } else if (!strcmp(line, "RFPRESET")) {
+        /* Apply a CC1101 register preset.  RFPRESET alone lists available presets. */
+        if (!args || !*args) {
+            char plist[128] = "";
+            for (size_t pi = 0; pi < CC_PRESET_COUNT; pi++) {
+                if (pi) strlcat(plist, ",", sizeof(plist));
+                strlcat(plist, cc_presets[pi].name, sizeof(plist));
+            }
+            pager_ble_printf("PRESETS: %s\n", plist);
+        } else {
+            bool found_p = false;
+            for (size_t pi = 0; pi < CC_PRESET_COUNT; pi++) {
+                if (!strcasecmp(args, cc_presets[pi].name)) {
+                    cc1101_apply_preset((unsigned)pi);
+                    reset_receiver_after_wake();
+                    pager_ble_printf("OK PRESET %s\n", cc_presets[pi].name);
+                    found_p = true;
+                    break;
+                }
+            }
+            if (!found_p)
+                pager_ble_send("ERR UNKNOWN PRESET\n");
+        }
+    } else if (!strcmp(line, "RFFAN")) {
+#if FA_BINS > 0
+        /* Frequency Analyzer: RFFAN START [center_MHz] [step_kHz] [BLE]
+         *                      RFFAN STOP */
+        if (args && !strcasecmp(args, "STOP")) {
+            if (rf_fa_active) {
+                rf_fa_active = false;
+                rf_fa_ble = false;
+                cc_strobe(0x36);
+                cc1101_set_frequency(rf_fa_saved_freq);
+                cc_strobe(0x34);
+                reset_receiver_after_wake();
+                pager_ble_send("RFFAN OFF\n");
+            } else {
+                pager_ble_send("RFFAN OFF\n");
+            }
+        } else if (!args || !strcasecmp(args, "STATUS")) {
+            pager_ble_printf("RFFAN %s CENTER %lu STEP %lu\n",
+                             rf_fa_active ? "ON" : "OFF",
+                             (unsigned long)fa_center_hz,
+                             (unsigned long)fa_step_hz);
+        } else {
+            /* START [center_MHz] [step_kHz] [BLE] */
+            char *p1 = args;
+            if (!strncasecmp(p1, "START", 5))
+                p1 += 5;
+            while (*p1 == ' ') p1++;
+            uint32_t center = radio_frequency_hz;
+            uint32_t step   = FA_STEP_HZ;
+            bool ble_stream = false;
+            char a1[32]={0}, a2[32]={0}, a3[32]={0};
+            sscanf(p1, "%31s %31s %31s", a1, a2, a3);
+            if (*a1 && strcasecmp(a1, "BLE")) parse_frequency(a1, &center);
+            if (*a2 && strcasecmp(a2, "BLE")) {
+                uint32_t skh;
+                if (parse_u32(a2, 10000U, &skh)) step = skh * 1000U;
+            }
+            if (!strcasecmp(a1,"BLE") || !strcasecmp(a2,"BLE") ||
+                !strcasecmp(a3,"BLE"))
+                ble_stream = true;
+            if (!step) step = FA_STEP_HZ;
+            if (rf_fa_active) {
+                rf_fa_active = false;
+                cc_strobe(0x36);
+                cc1101_set_frequency(rf_fa_saved_freq);
+                cc_strobe(0x34);
+                reset_receiver_after_wake();
+            }
+            rf_fa_saved_freq = radio_frequency_hz;
+            fa_center_hz     = center;
+            fa_step_hz       = step;
+            rf_fa_ble        = ble_stream;
+            memset(fa_rssi, (int8_t)FA_RSSI_MIN, sizeof(fa_rssi));
+            rf_fa_active = true;
+            ui_screen = UI_FA;
+            ui_note_activity();
+            pager_ble_printf("RFFAN ON CENTER %lu STEP %lu\n",
+                             (unsigned long)center, (unsigned long)step);
+        }
+#else
+        pager_ble_send("ERR FA NOT BUILT\n");
+#endif
+    } else if (!strcmp(line, "SLEEP")) {
+        if (args && !strcasecmp(args, "ON")) {
+            light_sleep_enabled = true;
+            setting_save_u8(SLEEP_NVS_KEY, 1U);
+        } else if (args && !strcasecmp(args, "OFF")) {
+            light_sleep_enabled = false;
+            setting_save_u8(SLEEP_NVS_KEY, 0U);
+        }
+        pager_ble_printf("SLEEP %s\n", light_sleep_enabled ? "ON" : "OFF");
     } else {
         pager_ble_send("ERR UNKNOWN COMMAND, TRY HELP\n");
     }
@@ -2768,6 +4209,18 @@ void app_main(void)
 #if RF_RAW_ENABLE && RF_LOG_ENABLE
     rf_log_load();
 #endif
+
+    /* Mount SPIFFS for persistent RF capture / .sub file storage. */
+    esp_vfs_spiffs_conf_t spiffs_conf = {
+        .base_path = "/spiffs",
+        .partition_label = NULL, /* uses first spiffs partition */
+        .max_files = 8,
+        .format_if_mount_failed = true,
+    };
+    esp_err_t spiffs_err = esp_vfs_spiffs_register(&spiffs_conf);
+    if (spiffs_err != ESP_OK)
+        ESP_LOGW(TAG, "SPIFFS mount failed: %s (continuing without it)",
+                 esp_err_to_name(spiffs_err));
 
     gpio_config_t gdo_cfg = {
         .pin_bit_mask = 1ULL << PIN_CC1101_GDO0,
@@ -2825,6 +4278,89 @@ void app_main(void)
 #if RF_RAW_ENABLE && RF_LOG_ENABLE
         if (rf_log_active)
             rf_log_poll();
+#endif
+#if RF_HUNT_ENABLE && RF_PRINCETON_ENABLE && RF_RAW_ENABLE
+        if (rf_hunt_active) {
+            if (rf_hunt_end_tick && (int32_t)(xTaskGetTickCount() - rf_hunt_end_tick) >= 0) {
+                rf_hunt_print_results();
+                rf_hunt_active = false;
+                rf_raw_end();
+            } else {
+                rf_hunt_poll();
+            }
+        }
+#endif
+#if SCRIPT_ENABLE
+        if (sct.active)
+            script_tick();
+#endif
+#if RF_RAW_ENABLE
+        if (rf_stream_active) {
+            size_t stream_n = 0;
+            if (pager_ook_stream_poll(rf_stream_chunk, RF_STREAM_CHUNK_SIZE,
+                                      &stream_n) && stream_n > 0) {
+                ble_send_widths("RFS", rf_stream_chunk, stream_n);
+                for (size_t si = 0; si < stream_n && rf_raw_count < RF_RAW_MAX_SAMPLES; si++)
+                    rf_raw_widths[rf_raw_count++] = rf_stream_chunk[si];
+#if RF_REC_ENABLE
+                /* RFSTREAM + SAVE: file is open when user passed SAVE to RFSTREAM START */
+                if (rf_rec_file) {
+                    fwrite(rf_stream_chunk, 2U, stream_n, rf_rec_file);
+                    rf_rec_count += (uint32_t)stream_n;
+                }
+#endif
+            }
+        }
+#if RF_REC_ENABLE
+        if (rf_rec_active && rf_rec_file) {
+            size_t rec_n = 0;
+            if (pager_ook_stream_poll(rf_stream_chunk, RF_STREAM_CHUNK_SIZE,
+                                      &rec_n) && rec_n > 0) {
+                fwrite(rf_stream_chunk, 2U, rec_n, rf_rec_file);
+                rf_rec_count += (uint32_t)rec_n;
+                /* Live-stream to phone for real-time preview and phone-side storage */
+                if (pager_ble_authorized())
+                    ble_send_widths("RFS", rf_stream_chunk, rec_n);
+            }
+        }
+#endif
+#endif
+#if FA_BINS > 0
+        if (rf_fa_active) {
+            /* One full sweep: FA_BINS × (5 ms settle + RSSI read). */
+            for (unsigned fa_b = 0; fa_b < FA_BINS; fa_b++) {
+                int32_t offset = (int32_t)fa_b - (int32_t)(FA_BINS / 2U);
+                uint32_t bin_f = (uint32_t)((int32_t)fa_center_hz +
+                                            offset * (int32_t)fa_step_hz);
+                if (bin_f >= 300000000UL && bin_f <= 500000000UL) {
+                    cc_strobe(0x36);
+                    cc1101_set_frequency(bin_f);
+                    cc_strobe(0x34);
+                    vTaskDelay(pdMS_TO_TICKS(5));
+                    uint8_t raw = cc_read_status(0x34); /* RSSI */
+                    int dbm = (raw >= 128 ? (int)raw - 256 : (int)raw) / 2 - RSSI_OFFSET_DBM;
+                    fa_rssi[fa_b] = (int8_t)(dbm < -128 ? -128 : dbm > 127 ? 127 : dbm);
+                } else {
+                    fa_rssi[fa_b] = (int8_t)FA_RSSI_MIN;
+                }
+            }
+            /* Restore listen frequency. */
+            cc_strobe(0x36);
+            cc1101_set_frequency(rf_fa_saved_freq);
+            cc_strobe(0x34);
+            if (ui_screen == UI_FA)
+                ui_render();
+            if (rf_fa_ble && pager_ble_authorized()) {
+                for (unsigned fa_b = 0; fa_b < FA_BINS; fa_b++) {
+                    int32_t off2 = (int32_t)fa_b - (int32_t)(FA_BINS / 2U);
+                    uint32_t bf2 = (uint32_t)((int32_t)fa_center_hz +
+                                              off2 * (int32_t)fa_step_hz);
+                    pager_ble_printf("FA %lu %d\n",
+                                     (unsigned long)bf2, (int)fa_rssi[fa_b]);
+                }
+                pager_ble_send("FA DONE\n");
+            }
+        }
 #endif
         ui_poll_button();
         ui_update_alert();

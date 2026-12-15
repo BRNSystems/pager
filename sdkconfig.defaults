@@ -3,6 +3,14 @@
 CONFIG_IDF_TARGET="esp32h2"
 CONFIG_ESPTOOLPY_FLASHSIZE_4MB=y
 
+# Custom partition table (nvs + phy + factory 1.375MB + spiffs 2.5MB)
+CONFIG_PARTITION_TABLE_CUSTOM=y
+CONFIG_PARTITION_TABLE_CUSTOM_FILENAME="partitions.csv"
+
+# SPIFFS for RF capture / .sub file storage (~2.5 MB partition)
+CONFIG_SPIFFS_USE_MAGIC=y
+CONFIG_SPIFFS_USE_MAGIC_LENGTH=y
+
 # BLE phone control (main/pager_ble.c) - NimBLE peripheral, no WiFi on the H2.
 CONFIG_BT_ENABLED=y
 CONFIG_BT_NIMBLE_ENABLED=y

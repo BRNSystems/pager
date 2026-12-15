@@ -3,44 +3,743 @@
 <meta name="viewport" content="width=device-width,initial-scale=1">
 <title>H2 Pager</title>
 <style>
-body{font:16px system-ui;margin:0 auto;max-width:480px;padding:12px;background:#111;color:#eee}
-button,input{font:inherit;padding:10px;margin:3px 0;border-radius:6px;border:1px solid #555;background:#222;color:#eee}
-button{background:#2a5;border:0;color:#fff} button:disabled{background:#444}
-input{width:100%;box-sizing:border-box} .row{display:flex;gap:6px} .row>*{flex:1}
-#log{height:50vh;overflow:auto;background:#000;padding:8px;font:13px monospace;white-space:pre-wrap;border-radius:6px}
-.rx{color:#6f6}.err{color:#f66}.tx{color:#8af}
+*{box-sizing:border-box}
+body{font:15px system-ui;margin:0 auto;max-width:540px;padding:12px;background:#0d1117;color:#e6edf3}
+h3{margin:0 0 8px}small{color:#8b949e}
+button,input,select{font:inherit;padding:8px 10px;margin:2px 0;border-radius:6px;border:1px solid #30363d;background:#161b22;color:#e6edf3}
+button{background:#238636;border:0;color:#fff;cursor:pointer}button:disabled{background:#21262d;color:#8b949e;cursor:default}
+button.red{background:#b62324} button.blue{background:#1f6feb} button.gray{background:#21262d}
+input{width:100%}.row{display:flex;gap:6px;flex-wrap:wrap}.row>*{flex:1;min-width:0}
+#log{height:40vh;overflow:auto;background:#010409;padding:8px;font:12px monospace;white-space:pre-wrap;border-radius:6px;border:1px solid #30363d}
+.rx{color:#3fb950}.err{color:#f85149}.tx{color:#58a6ff}.info{color:#d29922}
+details{margin:4px 0}summary{cursor:pointer;color:#58a6ff}
+#cli-row input{flex:3}#cli-row button{flex:1;min-width:60px}
+.sep{border:0;border-top:1px solid #21262d;margin:8px 0}
+/* SubGHz live panel */
+#sgz-wave{display:block;width:100%;background:#010409;border-radius:4px;border:1px solid #30363d}
+#sgz-rssi-bar{height:10px;background:#21262d;border-radius:4px;overflow:hidden;margin:4px 0}
+#sgz-rssi-fill{height:100%;background:#3fb950;width:0%;transition:width .3s}
+.hunt-row{display:flex;justify-content:space-between;font-size:11px;padding:2px 4px;border-bottom:1px solid #21262d}
+.hunt-row span:first-child{font-family:monospace;color:#3fb950}.hunt-row span:last-child{color:#8b949e}
 </style></head><body>
 <h3>H2 Pager <small id="st">disconnected</small></h3>
 <button id="conn" style="width:100%">Connect</button>
+<div id="sensor-banner" style="display:none;padding:6px 10px;background:#1a2635;border:1px solid #1f6feb;border-radius:4px;color:#58a6ff;font-family:monospace;font-size:12px;margin-bottom:6px"></div>
+
+<details open><summary>SubGHz Live</summary>
+<canvas id="sgz-wave" width="400" height="80"></canvas>
+<div id="sgz-rssi-bar"><div id="sgz-rssi-fill"></div></div>
+<div id="sgz-info" style="font-size:11px;color:#8b949e;margin:2px 0">Idle — tap Read or Stream to see signal</div>
+<div class="row" style="margin-top:4px">
+  <button id="sgz-read" class="blue">Read</button>
+  <button id="sgz-stream" class="blue">Stream</button>
+  <button id="sgz-stop" class="gray">Stop</button>
+  <button id="sgz-replay" class="green">Replay</button>
+</div>
+<div class="row">
+  <button id="sgz-analyze">Analyze last</button>
+  <button id="sgz-save">Save .ook</button>
+  <input id="sgz-freq" placeholder="MHz (blank=current)" inputmode="decimal" style="flex:2">
+</div>
+</details>
+
+<hr class="sep">
+<details><summary>RF Hunter (noise-filtered collection)</summary>
+<div class="row">
+  <input id="hunt-mins" placeholder="mins (0=∞)" inputmode="numeric" style="flex:1">
+  <input id="hunt-minhits" placeholder="min hits (2)" inputmode="numeric" style="flex:1">
+  <input id="hunt-capms" placeholder="cap ms (400)" inputmode="numeric" style="flex:1">
+</div>
+<div class="row">
+  <button id="hunt-start" class="blue">Hunt: start</button>
+  <button id="hunt-stop" class="gray">Hunt: stop</button>
+  <button data-c="RFHUNT RESULTS">Results</button>
+  <button data-c="RFHUNT CLEAR" class="gray">Clear</button>
+</div>
+<div id="hunt-table" style="margin-top:4px"></div>
+</details>
+
+<hr class="sep">
+<details><summary>Device Scripts (.scr files)</summary>
+<div class="row">
+  <button id="scr-list" class="gray">List scripts</button>
+  <input id="scr-name" placeholder="script name (no .scr)" style="flex:2">
+  <button id="scr-run" class="blue">Run</button>
+  <button data-c="SCRIPT STOP" class="gray">Stop</button>
+</div>
+<div id="scr-files" style="font-size:11px;color:#8b949e;margin:4px 0"></div>
+<div id="scr-out" style="font-size:11px;color:#d29922;margin:4px 0;max-height:80px;overflow:auto"></div>
+<details style="margin-top:4px"><summary style="color:#8b949e;font-size:11px">Upload a .scr file</summary>
+<div class="row">
+  <input id="scr-upload-name" placeholder="name (e.g. myhunt)" style="flex:2">
+  <label style="flex:1"><button class="gray" onclick="document.getElementById('scr-upload').click()" style="width:100%">Choose file</button>
+  <input type="file" id="scr-upload" accept=".scr,.txt" style="display:none"></label>
+</div>
+</details>
+</details>
+
+<hr class="sep">
 <div id="log"></div>
-<div class="row"><input id="ric" placeholder="RIC" inputmode="numeric"><input id="txt" placeholder="Message (max 32)" maxlength="32" style="flex:3"></div>
-<div class="row"><button data-s="1">Send page</button><button data-c="STATUS">Status</button><button data-c="HIST 5">History</button></div>
-<div class="row"><input id="freq" placeholder="MHz" inputmode="decimal"><button data-f="1">Set freq</button><button data-c="MYRIC">My RIC…</button></div>
+
+<hr class="sep">
+<details open><summary>POCSAG TX / Status</summary>
+<div class="row">
+  <input id="ric" placeholder="RIC" inputmode="numeric" style="flex:1">
+  <input id="txt" placeholder="Message (max 32)" maxlength="32" style="flex:3">
+</div>
+<div class="row">
+  <button data-s="1">Send page</button>
+  <button data-c="STATUS">Status</button>
+  <button data-c="HIST 5">History</button>
+  <button data-c="RICS">RIC list</button>
+</div>
+<div class="row">
+  <input id="freq" placeholder="MHz (e.g. 433.92)" inputmode="decimal">
+  <button data-f="1">Set freq</button>
+  <button data-c="MYRIC">My RIC…</button>
+</div>
+<div class="row">
+  <button data-c="FILTER ALL">Filter: ALL</button>
+  <button data-c="FILTER MY">Filter: MY</button>
+  <button data-c="CLEAR" class="gray">Clear history</button>
+</div>
+</details>
+
+<hr class="sep">
+<details open><summary>RF Raw Capture / Replay</summary>
+<div class="row">
+  <button id="rfcap">Capture (1s)</button>
+  <button data-c="RFPLAY">Replay once</button>
+  <button id="rfplay5">Replay 5s</button>
+</div>
+<div class="row">
+  <button id="rfstream-start" class="blue">Stream: start</button>
+  <button id="rfstream-stop" class="red">Stream: stop</button>
+  <button data-c="RFSTREAM">Stream status</button>
+</div>
+<div class="row">
+  <button id="export-sub" class="gray" disabled>Export .sub</button>
+  <label style="flex:1"><button class="gray" onclick="document.getElementById('sub-load').click()" style="width:100%">Load .sub file</button>
+  <input type="file" id="sub-load" accept=".sub" style="display:none"></label>
+</div>
+<div id="rfd-status" style="font-size:12px;color:#8b949e;margin:4px 0"></div>
+</details>
+
+<hr class="sep">
+<details open><summary>Fixed-code Protocols (Princeton / CAME / NICE …)</summary>
+<div class="row">
+  <input id="code" placeholder="Decoded code (hex)" style="flex:2">
+  <button id="resend" disabled>Resend</button>
+  <button id="resend5">Resend 5s</button>
+</div>
+<div class="row">
+  <button data-c="RFDECODE">Re-decode last cap</button>
+</div>
+</details>
+
+<hr class="sep">
+<details><summary>RF Logger (passive sniffer)</summary>
+<div class="row">
+  <button data-c="RFLOG ON">Logger: start</button>
+  <button data-c="RFLOG OFF">Logger: stop</button>
+  <button data-c="RFLOG">Logger status</button>
+</div>
+<div class="row">
+  <button data-c="RFLOGREAD">Read log</button>
+  <button id="rflogplay-btn">Replay latest</button>
+  <button id="rflogplay5-btn">Replay latest 5s</button>
+  <button data-c="RFLOGCLEAR" class="gray">Clear log</button>
+</div>
+</details>
+
+<hr class="sep">
+<details><summary>Device File System (.sub files)</summary>
+<div class="row">
+  <button id="rfls-btn">List files</button>
+  <input id="savename" placeholder="Filename (no .sub)" style="flex:2">
+  <button id="rfsave-btn">Save capture</button>
+</div>
+<div id="fs-list" style="font-size:12px;color:#8b949e;margin:4px 0;min-height:20px"></div>
+</details>
+
+<hr class="sep">
+<details><summary>CC1101 Presets</summary>
+<div class="row">
+  <select id="preset-sel" style="flex:3;background:#161b22;color:#e6edf3;border:1px solid #30363d;border-radius:4px;padding:6px">
+    <option value="OOK650">OOK650 — 650 kHz BW (Flipper wide)</option>
+    <option value="OOK270">OOK270 — 270 kHz BW (Flipper narrow)</option>
+    <option value="FSK9K6">FSK9K6 — 2-FSK 9600 baud</option>
+    <option value="FSK2K4">FSK2K4 — 2-FSK 2400 baud</option>
+    <option value="GFSK9K9">GFSK9K9 — Gaussian FSK 9.99 kbps (sensors, Oregon v3)</option>
+    <option value="POCSAG">POCSAG — restore POCSAG defaults</option>
+  </select>
+  <button id="preset-apply" class="blue">Apply</button>
+  <button id="preset-list" class="gray">List</button>
+</div>
+</details>
+
+<hr class="sep">
+<details><summary>Frequency Analyzer (live RSSI)</summary>
+<div class="row">
+  <input id="fa-center" placeholder="Center MHz (433.92)" inputmode="decimal" style="flex:2">
+  <input id="fa-step" placeholder="Step kHz (50)" inputmode="numeric" style="flex:1">
+</div>
+<div class="row">
+  <button id="fa-start" class="blue">FA Start</button>
+  <button id="fa-stop" class="gray">FA Stop</button>
+  <button id="fa-ble" class="gray">FA+BLE</button>
+</div>
+<canvas id="fa-canvas" width="400" height="120" style="display:block;margin:4px 0;width:100%;background:#010409;border-radius:4px"></canvas>
+<div id="fa-status" style="font-size:11px;color:#8b949e"></div>
+</details>
+
+<hr class="sep">
+<details><summary>Frequency Scanner (RSSI)</summary>
+<div class="row">
+  <input id="scan-start" placeholder="Start MHz (433.0)" inputmode="decimal" style="flex:1">
+  <input id="scan-stop" placeholder="Stop MHz (434.0)" inputmode="decimal" style="flex:1">
+  <input id="scan-step" placeholder="Step kHz (50)" inputmode="numeric" style="flex:1">
+</div>
+<div class="row">
+  <button id="scan-btn" class="blue">Scan</button>
+  <button id="scan-chart-btn" class="gray" disabled>Show chart</button>
+</div>
+<div id="scan-results" style="font-size:11px;color:#8b949e;max-height:120px;overflow:auto"></div>
+</details>
+
+<hr class="sep">
+<details><summary>Settings</summary>
+<div class="row">
+  <button data-c="SLEEP ON">Sleep: ON</button>
+  <button data-c="SLEEP OFF">Sleep: OFF</button>
+</div>
+</details>
+
+<hr class="sep">
+<details open><summary>Raw CLI</summary>
+<div class="row" id="cli-row">
+  <input id="cli" placeholder="Command (e.g. STATUS, RFLOGPLAY 0 5)">
+  <button id="cli-send" disabled>Send</button>
+</div>
+<div id="cli-history" style="font-size:11px;color:#8b949e"></div>
+</details>
+
 <script>
 const U=s=>`6e400${s}-b5a3-f393-e0a9-e50e24dcca9e`, $=id=>document.getElementById(id);
-let rx, dev, buf='';
+let rx, dev, buf='', rfd=[], rfFreq=433920000, lastProtocol='PRINCETON', cliHist=[], cliIdx=-1;
+let streamBuf=[];
+let faData=[], faFreqs=[];
+let huntCodes={};   // code key → {proto,code,hits,pulse_us}
+let scrFiles=[];
+let sgzBuf=[];      // accumulated waveform pulses for the live canvas
+
 const log=(t,c='')=>{const d=document.createElement('div');d.className=c;d.textContent=t;$('log').append(d);$('log').scrollTop=1e9};
-const on=v=>{for(const b of document.querySelectorAll('button:not(#conn)'))b.disabled=!v;
-  $('st').textContent=v?'connected':'disconnected';$('conn').textContent=v?'Disconnect':'Connect'};
-async function send(c){ if(!rx)return; log('> '+c,'tx'); try{await rx.writeValueWithResponse(new TextEncoder().encode(c))}catch(e){log(e.message,'err')} }
+
+// Matches "PRINCETON A1B2C3 T=350 REPEATS=4 BITS=24"
+const decRe=/^([A-Z0-9-]+) ([0-9A-Fa-f]+) T=(\d+) REPEATS=(\d+)(?:\s+BITS=(\d+))?$/;
+
+function handleLine(l) {
+  if (handleFsLine(l)) return; // intercept SUBFILE blocks before logging
+
+  // Sensor decode: "SENSOR NEXUS ID=A5 TEMP=23.4C HUM=65% CH=2 BATT=OK"
+  if (l.startsWith('SENSOR ')) {
+    const sb = $('sensor-banner');
+    if (sb) { sb.textContent = l; sb.style.display = 'block'; }
+    log(l, 'info'); return;
+  }
+  const cls = l.startsWith('RX') ? 'rx' : l.startsWith('ERR') ? 'err'
+             : l.startsWith('RFS ') || l.startsWith('RFD ') ? 'info' : '';
+
+  // Accumulate raw pulse data from RFCAP
+  if (l.startsWith('RFD ')) {
+    const parts = l.slice(4).split(',');
+    rfd.push(...parts.map(Number).filter(x=>x>0));
+    $('rfd-status').textContent = `Captured ${rfd.length} pulses`;
+    if (rfd.length > 0) { $('export-sub').disabled = false; }
+    return; // don't clutter log with raw data lines
+  }
+  if (l.startsWith('RFCAP ')) {
+    const p = l.split(' ');
+    rfFreq = p[2] ? parseInt(p[2]) : rfFreq;
+    rfd = [];
+    $('rfd-status').textContent = 'Capturing…';
+    log(l, 'info');
+    return;
+  }
+
+  // RFHUNT protocol lines
+  if (l.startsWith('RFHUNT ')) {
+    handleHuntLine(l); log(l,'info'); return;
+  }
+  // Script output
+  if (l.startsWith('SCRIPT:') || l.startsWith('SCRIPT ')) {
+    $('scr-out').textContent += l + '\n'; $('scr-out').scrollTop = 1e9;
+    log(l,'info'); return;
+  }
+  // RFWAIT RSSI progress
+  if (l.startsWith('RFS WAIT RSSI=')) {
+    const dbm = parseInt(l.split('=')[1]);
+    updateRssiBar(dbm);
+    $('sgz-info').textContent = `Waiting for signal… RSSI ${dbm} dBm`;
+    return;
+  }
+  if (l === 'RFWAIT SIGNAL') { $('sgz-info').textContent = 'Signal detected! Capturing…'; log(l,'info'); return; }
+  if (l === 'RFWAIT TIMEOUT') { $('sgz-info').textContent = 'No signal in timeout window.'; log(l,'info'); return; }
+
+  // Accumulate streaming data
+  if (l.startsWith('RFS ')) {
+    const parts = l.slice(4).split(',');
+    const nums = parts.map(Number).filter(x=>x>0);
+    streamBuf.push(...nums);
+    sgzBuf.push(...nums);
+    drawWaveform();
+    $('rfd-status').textContent = `Streaming: ${streamBuf.length} pulses`;
+    $('sgz-info').textContent = `Streaming: ${streamBuf.length} pulses`;
+    return;
+  }
+  if (l === 'RFSTREAM OFF') {
+    if (streamBuf.length > 0) {
+      rfd = [...streamBuf];
+      $('rfd-status').textContent = `Stream done: ${rfd.length} pulses`;
+      $('export-sub').disabled = false;
+      $('sgz-info').textContent = `Done: ${rfd.length} pulses`;
+    }
+    streamBuf = [];
+  }
+
+  // Frequency Analyzer lines: "FA 433920000 -78"
+  if (l.startsWith('FA ') && !l.startsWith('FA DONE') && !l.startsWith('RFFAN')) {
+    const p = l.split(' ');
+    if (p.length >= 3) {
+      faFreqs.push(parseInt(p[1]) / 1e6);
+      faData.push(parseInt(p[2]));
+      $('fa-status').textContent = `${faData.length} bins… last: ${(parseInt(p[1])/1e6).toFixed(3)} MHz = ${p[2]} dBm`;
+    }
+    return;
+  }
+  if (l === 'FA DONE') {
+    $('fa-status').textContent = `Sweep done: ${faData.length} bins`;
+    drawFA();
+    faData=[]; faFreqs=[];
+    return;
+  }
+
+  // RSSI scan results: "433.050 -72" format
+  const scanM = /^(\d+\.\d+) (-?\d+)$/.exec(l);
+  if (scanM) {
+    scanData.push([parseFloat(scanM[1]), parseInt(scanM[2])]);
+    $('scan-results').textContent = `${scanData.length} points… last: ${scanM[1]} MHz = ${scanM[2]} dBm`;
+    return;
+  }
+  if (l === 'SCAN DONE') {
+    $('scan-results').textContent = `Done: ${scanData.length} points`;
+    $('scan-chart-btn').disabled = false;
+    return;
+  }
+  if (l.startsWith('SCAN ') && !scanM) { $('scan-results').textContent = l; return; }
+
+  // Script file list
+  if (maybeHandleScriptList(l)) return;
+
+  // Filesystem list lines: file names ending in .sub
+  if (l.endsWith('.sub') || l.endsWith('.ook') || l.startsWith('OK ') && l.includes('FILES')) {
+    $('fs-list').textContent += l + '\n';
+    if (l.endsWith('.sub')) {
+      const fname = l.trim();
+      if (!$('fs-btn-'+fname)) {
+        const row = document.createElement('div');
+        row.style.cssText = 'display:flex;gap:4px;margin:2px 0';
+        row.innerHTML = `<span style="flex:2;font-size:12px;color:#e6edf3">${fname}</span>
+          <button id="fs-btn-${fname}" onclick="send('RFLOAD ${fname}')" style="flex:1;font-size:11px;padding:4px">Load</button>
+          <button onclick="send('RFGET ${fname}')" style="flex:1;font-size:11px;padding:4px;background:#1f6feb">Get</button>
+          <button onclick="send('RFRM ${fname}')" style="flex:1;font-size:11px;padding:4px;background:#b62324">Del</button>`;
+        $('fs-list').appendChild(row);
+      }
+    }
+    return;
+  }
+
+  // Auto-fill code field from decode line
+  const m = decRe.exec(l);
+  if (m) {
+    lastProtocol = m[1];
+    $('code').value = m[2];
+    $('resend').disabled = false;
+    $('resend5').disabled = !rx;
+  }
+
+  log(l, cls);
+}
+
+const on=v=>{
+  for(const b of document.querySelectorAll('button:not(#conn,#export-sub)'))b.disabled=!v;
+  $('cli-send').disabled=!v;
+  $('st').textContent=v?'connected':'disconnected';
+  $('conn').textContent=v?'Disconnect':'Connect';
+};
+
+async function send(c){
+  if(!rx) return;
+  log('> '+c,'tx');
+  try{ await rx.writeValueWithResponse(new TextEncoder().encode(c+'\n')); }
+  catch(e){ log(e.message,'err'); }
+}
+
 $('conn').onclick=async()=>{
-  if(dev?.gatt.connected){dev.gatt.disconnect();return}
+  if(dev?.gatt.connected){ dev.gatt.disconnect(); return; }
   try{
     dev=await navigator.bluetooth.requestDevice({filters:[{services:[U('001')]}]});
-    dev.ongattserverdisconnected=()=>{rx=null;on(0);log('disconnected')};
-    const svc=await (await dev.gatt.connect()).getPrimaryService(U('001'));
+    dev.ongattserverdisconnected=()=>{ rx=null; on(0); log('disconnected'); };
+    const svc=await(await dev.gatt.connect()).getPrimaryService(U('001'));
     rx=await svc.getCharacteristic(U('002'));
     const tx=await svc.getCharacteristic(U('003'));
-    tx.oncharacteristicvaluechanged=e=>{buf+=new TextDecoder().decode(e.target.value);
-      let i;while((i=buf.indexOf('\n'))>=0){const l=buf.slice(0,i);buf=buf.slice(i+1);log(l,l.startsWith('RX')?'rx':l.startsWith('ERR')?'err':'')}};
-    await tx.startNotifications(); on(1); log('connected'); send('STATUS');
-  }catch(e){log(e.message,'err')}
+    tx.oncharacteristicvaluechanged=e=>{
+      buf+=new TextDecoder().decode(e.target.value);
+      let i;
+      while((i=buf.indexOf('\n'))>=0){ const l=buf.slice(0,i).trim(); buf=buf.slice(i+1); if(l)handleLine(l); }
+    };
+    await tx.startNotifications(); on(0); on(1); log('connected'); send('STATUS');
+  }catch(e){ log(e.message,'err'); }
 };
-document.onclick=e=>{const b=e.target;
-  if(b.dataset.c==='MYRIC'){const r=prompt('Own RIC (0-2097151)');if(r)send('MYRIC '+r)}
-  else if(b.dataset.c)send(b.dataset.c);
-  else if(b.dataset.s){if($('ric').value&&$('txt').value)send(`SEND ${$('ric').value} ${$('txt').value}`)}
-  else if(b.dataset.f&&$('freq').value)send('FREQ '+$('freq').value)};
-if(!navigator.bluetooth){log('Web Bluetooth unsupported: use Chrome/Edge (Android or desktop).','err');$('conn').disabled=true}
+
+// Generic button dispatch
+document.addEventListener('click', e=>{
+  const b=e.target;
+  if(!b.dataset) return;
+  if(b.dataset.c==='MYRIC'){ const r=prompt('Own RIC (0-2097151)'); if(r) send('MYRIC '+r); }
+  else if(b.dataset.c) send(b.dataset.c);
+  else if(b.dataset.s){ if($('ric').value&&$('txt').value) send(`SEND ${$('ric').value} ${$('txt').value}`); }
+  else if(b.dataset.f&&$('freq').value) send('FREQ '+$('freq').value);
+});
+
+$('rfcap').addEventListener('click',()=>{
+  const f=$('freq').value.trim();
+  rfd=[]; $('rfd-status').textContent=''; $('export-sub').disabled=true;
+  send(f?`RFCAP 1000 ${f}`:'RFCAP 1000');
+});
+$('rfplay5').addEventListener('click',()=>{ const f=$('freq').value.trim(); send(f?`RFPLAY ${f} 5`:'RFPLAY 5'); });
+$('rfstream-start').addEventListener('click',()=>{
+  streamBuf=[]; $('rfd-status').textContent='Streaming…';
+  const f=$('freq').value.trim(); send(f?`RFSTREAM START ${f}`:'RFSTREAM START');
+});
+$('rfstream-stop').addEventListener('click',()=>send('RFSTREAM STOP'));
+$('resend').addEventListener('click',()=>{
+  const c=$('code').value.trim(); if(c) send(`RFCODESEND ${lastProtocol} ${c}`);
+});
+$('resend5').addEventListener('click',()=>{
+  const c=$('code').value.trim(); if(c) send(`RFCODESEND ${lastProtocol} ${c} 350 4 0 5`);
+});
+$('rflogplay-btn').addEventListener('click',()=>send('RFLOGPLAY 0'));
+$('rflogplay5-btn').addEventListener('click',()=>send('RFLOGPLAY 0 5'));
+
+// Filesystem
+let gettingFile = null, getLines = [];
+$('rfls-btn').addEventListener('click',()=>{ $('fs-list').textContent=''; send('RFLS'); });
+$('rfsave-btn').addEventListener('click',()=>{
+  const n=$('savename').value.trim();
+  send(n?`RFSAVE ${n}`:'RFSAVE');
+});
+
+// RFGET — reassemble file from SUBFILE START…END
+function handleFsLine(l) {
+  if (gettingFile && l === 'SUBFILE END') {
+    const blob=new Blob([getLines.join('\n')+'\n'],{type:'text/plain'});
+    const a=document.createElement('a'); a.href=URL.createObjectURL(blob);
+    a.download=gettingFile; a.click(); URL.revokeObjectURL(a.href);
+    gettingFile=null; getLines=[]; return true;
+  }
+  if (gettingFile) { getLines.push(l); return true; }
+  if (l.startsWith('SUBFILE START ')) { gettingFile=l.slice(14).trim(); getLines=[]; return true; }
+  return false;
+}
+
+// Frequency Analyzer canvas
+function drawFA() {
+  const cv = $('fa-canvas'), ctx = cv.getContext('2d');
+  const W = cv.width, H = cv.height, PAD = 25;
+  ctx.fillStyle = '#010409'; ctx.fillRect(0,0,W,H);
+  if (!faData.length) return;
+  const rMin = -100, rMax = -20;
+  const bw = (W - PAD) / faData.length;
+  ctx.fillStyle = '#3fb950';
+  for (let i = 0; i < faData.length; i++) {
+    const r = Math.max(rMin, Math.min(rMax, faData[i]));
+    const barH = (r - rMin) / (rMax - rMin) * (H - PAD);
+    ctx.fillRect(PAD + i * bw, H - barH, Math.max(1, bw - 1), barH);
+  }
+  ctx.fillStyle = '#8b949e'; ctx.font = '9px monospace';
+  if (faFreqs.length) {
+    ctx.fillText(faFreqs[0].toFixed(2), PAD, H - 2);
+    ctx.fillText(faFreqs[faFreqs.length-1].toFixed(2), W - 36, H - 2);
+  }
+  ctx.fillText(`${rMax}dBm`, 0, PAD);
+  ctx.fillText(`${rMin}dBm`, 0, H - 2);
+}
+
+// Preset buttons
+$('preset-apply').addEventListener('click', () => {
+  const p = $('preset-sel').value;
+  if (p) send(`RFPRESET ${p}`);
+});
+$('preset-list').addEventListener('click', () => send('RFPRESET'));
+
+// FA buttons
+$('fa-start').addEventListener('click', () => {
+  faData = []; faFreqs = []; $('fa-status').textContent = 'Starting…';
+  const c = $('fa-center').value.trim(), s = $('fa-step').value.trim();
+  let cmd = 'RFFAN START';
+  if (c) cmd += ` ${c}`;
+  if (s) cmd += ` ${s}`;
+  send(cmd);
+});
+$('fa-stop').addEventListener('click', () => send('RFFAN STOP'));
+$('fa-ble').addEventListener('click', () => {
+  faData = []; faFreqs = []; $('fa-status').textContent = 'Starting (BLE stream)…';
+  const c = $('fa-center').value.trim(), s = $('fa-step').value.trim();
+  let cmd = 'RFFAN START';
+  if (c) cmd += ` ${c}`;
+  if (s) cmd += ` ${s}`;
+  cmd += ' BLE';
+  send(cmd);
+});
+
+// Scan
+let scanData = [];
+$('scan-btn').addEventListener('click',()=>{
+  scanData=[]; $('scan-results').textContent='Scanning…'; $('scan-chart-btn').disabled=true;
+  const s=$('scan-start').value.trim(), e=$('scan-stop').value.trim(), k=$('scan-step').value.trim();
+  let cmd='RFSCAN';
+  if(s) cmd+=` ${s}`; if(e) cmd+=` ${e}`; if(k) cmd+=` ${k}`;
+  send(cmd);
+});
+$('scan-chart-btn').addEventListener('click',()=>{
+  if(!scanData.length) return;
+  const w=400,h=120,pad=30;
+  const freqs=scanData.map(r=>r[0]), rssis=scanData.map(r=>r[1]);
+  const fMin=Math.min(...freqs),fMax=Math.max(...freqs);
+  const rMin=Math.min(...rssis),rMax=Math.max(...rssis);
+  const fx=f=>pad+(f-fMin)/(fMax-fMin||1)*(w-2*pad);
+  const fy=r=>h-pad-(r-rMin)/(rMax-rMin||1)*(h-2*pad);
+  let pts=scanData.map(r=>`${fx(r[0]).toFixed(1)},${fy(r[1]).toFixed(1)}`).join(' ');
+  const svg=`<svg xmlns="http://www.w3.org/2000/svg" width="${w}" height="${h}" style="background:#010409">
+    <polyline points="${pts}" fill="none" stroke="#3fb950" stroke-width="1.5"/>
+    <text x="${pad}" y="${h-5}" fill="#8b949e" font-size="9">${fMin.toFixed(2)}</text>
+    <text x="${w-pad-20}" y="${h-5}" fill="#8b949e" font-size="9">${fMax.toFixed(2)}</text>
+    <text x="2" y="${fy(rMax).toFixed(0)}" fill="#8b949e" font-size="9">${rMax}dBm</text>
+  </svg>`;
+  const d=$('scan-results'); d.innerHTML=svg;
+});
+
+// .sub file export
+$('export-sub').addEventListener('click',()=>{
+  if(!rfd.length){ alert('No capture data yet.'); return; }
+  const lines = ['Filetype: Flipper SubGhz RAW File','Version: 1',
+    `Frequency: ${rfFreq}`,
+    'Preset: FuriHalSubGhzPresetOok650Async','Protocol: RAW'];
+  // Build RAW_Data lines (~80 values per line)
+  for(let i=0;i<rfd.length;i+=80){
+    const chunk=rfd.slice(i,i+80).map((v,j)=>((i+j)%2===0?1:-1)*v).join(' ');
+    lines.push('RAW_Data: '+chunk);
+  }
+  const blob=new Blob([lines.join('\n')+'\n'],{type:'text/plain'});
+  const a=document.createElement('a');
+  a.href=URL.createObjectURL(blob);
+  a.download=`capture_${rfFreq}.sub`;
+  a.click(); URL.revokeObjectURL(a.href);
+});
+
+// .sub file import — parse and upload to device via RFBUF
+$('sub-load').addEventListener('change',async e=>{
+  const file=e.target.files[0]; if(!file) return;
+  const text=await file.text();
+  const lines=text.split('\n');
+  let freq=433920000, pulses=[];
+  for(const l of lines){
+    if(l.startsWith('Frequency:')) freq=parseInt(l.split(':')[1].trim());
+    if(l.startsWith('RAW_Data:')){
+      const vals=l.slice(9).trim().split(/\s+/).map(Number);
+      pulses.push(...vals.map(Math.abs));
+    }
+    // Key file: build from RFCODESEND
+    if(l.startsWith('Protocol:') && !l.includes('RAW')){
+      const proto=l.split(':')[1].trim();
+      const keyLine=lines.find(x=>x.startsWith('Key:'));
+      const teLine=lines.find(x=>x.startsWith('TE:'));
+      const freqLine=lines.find(x=>x.startsWith('Frequency:'));
+      const f2=freqLine?parseInt(freqLine.split(':')[1].trim()):freq;
+      if(keyLine){
+        const hex=parseInt(keyLine.split(':')[1].trim()).toString(16).toUpperCase();
+        const te=teLine?teLine.split(':')[1].trim():'350';
+        const mhz=(f2/1e6).toFixed(3);
+        send(`RFCODESEND ${proto} ${hex} ${te} 4 ${mhz}`);
+        log(`Loaded .sub key file: ${proto} ${hex}`,'info');
+        return;
+      }
+    }
+  }
+  if(!pulses.length){ log('No RAW_Data found in .sub file','err'); return; }
+  log(`Loading ${pulses.length} pulses from ${file.name}…`,'info');
+  if(!rx){ log('Not connected','err'); return; }
+  await send(`RFBUF CLEAR`);
+  await send(`RFBUF FREQ ${(freq/1e6).toFixed(3)}`);
+  // Send in chunks of 48 (fits within BLE_CMD_MAX_LEN)
+  for(let i=0;i<pulses.length;i+=48){
+    await send(`RFBUF ADD ${pulses.slice(i,i+48).join(',')}`);
+  }
+  rfFreq=freq; rfd=[...pulses]; $('export-sub').disabled=false;
+  log(`Loaded ${pulses.length} pulses — use Replay to send`,'info');
+  e.target.value='';
+});
+
+// ── SubGHz live waveform ──────────────────────────────────────────────
+function drawWaveform() {
+  const cv = $('sgz-wave'), ctx = cv.getContext('2d');
+  const W = cv.width, H = cv.height;
+  ctx.fillStyle = '#010409'; ctx.fillRect(0,0,W,H);
+  if (!sgzBuf.length) return;
+  // Show last 400 pulses, alternating on/off as coloured bars
+  const show = sgzBuf.slice(-400);
+  const total = show.reduce((a,v)=>a+v, 0) || 1;
+  let x = 0;
+  show.forEach((w,i) => {
+    const bw = w / total * W;
+    ctx.fillStyle = i%2===0 ? '#3fb950' : '#21262d';
+    ctx.fillRect(x, 4, Math.max(1, bw-1), H-8);
+    x += bw;
+  });
+}
+
+function updateRssiBar(dbm) {
+  const pct = Math.max(0, Math.min(100, (dbm + 110) / 90 * 100));
+  const fill = $('sgz-rssi-fill');
+  fill.style.width = pct + '%';
+  fill.style.background = pct > 60 ? '#3fb950' : pct > 30 ? '#d29922' : '#f85149';
+}
+
+function sgzFreqArg() {
+  const f = $('sgz-freq').value.trim(); return f ? ' '+f : '';
+}
+
+$('sgz-read').addEventListener('click', () => {
+  sgzBuf = []; drawWaveform();
+  $('sgz-info').textContent = 'Waiting for signal…';
+  send('RFWAIT 10 1000' + sgzFreqArg());
+});
+$('sgz-stream').addEventListener('click', () => {
+  sgzBuf = []; streamBuf = []; drawWaveform();
+  $('sgz-info').textContent = 'Streaming…';
+  send('RFSTREAM START' + sgzFreqArg());
+});
+$('sgz-stop').addEventListener('click', () => {
+  send(rf_stream_active_flag ? 'RFSTREAM STOP' : 'RFSTREAM STOP');
+  $('sgz-info').textContent = 'Stopped.';
+});
+$('sgz-replay').addEventListener('click', () => send('RFPLAY' + sgzFreqArg()));
+$('sgz-analyze').addEventListener('click', () => send('RFDECODE'));
+$('sgz-save').addEventListener('click', () => {
+  const ts = Math.floor(Date.now()/1000);
+  send(`RFSAVEB sgz_${ts}`);
+});
+let rf_stream_active_flag = false;
+
+// ── RF Hunter ─────────────────────────────────────────────────────────
+function handleHuntLine(l) {
+  // RFHUNT NEW PRINCETON CODE=A1B2C3 T=350us FREQ=433920000
+  // RFHUNT HIT PRINCETON CODE=A1B2C3 HITS=3
+  // RFHUNT R PRINCETON CODE=A1B2C3 HITS=5 T=350us
+  const newM = /^RFHUNT NEW (\S+) CODE=([0-9A-F]+) T=(\d+)us/.exec(l);
+  const hitM = /^RFHUNT (?:HIT|UPDATE) (\S+) CODE=([0-9A-F]+) HITS=(\d+)/.exec(l);
+  const resM = /^RFHUNT R (\S+) CODE=([0-9A-F]+) HITS=(\d+) T=(\d+)us/.exec(l);
+  const doneM = /^RFHUNT DONE/.exec(l);
+  if (newM) {
+    const key = newM[1]+newM[2];
+    huntCodes[key] = {proto:newM[1], code:newM[2], hits:1, pulse_us:parseInt(newM[3])};
+  } else if (hitM) {
+    const key = hitM[1]+hitM[2];
+    if (huntCodes[key]) huntCodes[key].hits = parseInt(hitM[3]);
+    else huntCodes[key] = {proto:hitM[1], code:hitM[2], hits:parseInt(hitM[3]), pulse_us:0};
+  } else if (resM) {
+    const key = resM[1]+resM[2];
+    huntCodes[key] = {proto:resM[1], code:resM[2], hits:parseInt(resM[3]), pulse_us:parseInt(resM[4])};
+  }
+  if (newM || hitM || resM || doneM) renderHuntTable();
+}
+
+function renderHuntTable() {
+  const tbl = $('hunt-table');
+  const entries = Object.values(huntCodes).sort((a,b)=>b.hits-a.hits);
+  if (!entries.length) { tbl.textContent = ''; return; }
+  tbl.innerHTML = '';
+  entries.forEach(e => {
+    const row = document.createElement('div');
+    row.className = 'hunt-row';
+    row.innerHTML = `<span>${e.proto} ${e.code}</span>
+      <span>×${e.hits} T=${e.pulse_us}µs
+        <button onclick="send('RFCODESEND ${e.proto} ${e.code}')" style="font-size:10px;padding:2px 6px;margin-left:4px">Replay</button>
+      </span>`;
+    tbl.appendChild(row);
+  });
+}
+
+$('hunt-start').addEventListener('click', () => {
+  huntCodes = {}; $('hunt-table').textContent = '';
+  const mins = $('hunt-mins').value.trim() || '0';
+  const hits = $('hunt-minhits').value.trim() || '2';
+  const cap  = $('hunt-capms').value.trim() || '';
+  let cmd = `RFHUNT START ${mins} ${hits}`;
+  if (cap) cmd += ` ${cap}`;
+  send(cmd);
+});
+$('hunt-stop').addEventListener('click', () => send('RFHUNT STOP'));
+
+// ── Scripts ───────────────────────────────────────────────────────────
+$('scr-list').addEventListener('click', () => {
+  $('scr-files').textContent = '';
+  send('SCRIPT LIST');
+});
+$('scr-run').addEventListener('click', () => {
+  const n = $('scr-name').value.trim();
+  if (!n) { alert('Enter a script name.'); return; }
+  $('scr-out').textContent = '';
+  send(`SCRIPT RUN ${n}`);
+});
+
+// Script file lines (names ending .scr)
+function maybeHandleScriptList(l) {
+  if (l.endsWith('.scr')) {
+    const sf = $('scr-files');
+    const fname = l.trim();
+    const row = document.createElement('div');
+    row.style.cssText = 'display:flex;gap:4px;margin:2px 0;align-items:center';
+    row.innerHTML = `<span style="flex:2;font-size:12px">${fname}</span>
+      <button onclick="$('scr-name').value='${fname.replace('.scr','')}';$('scr-out').textContent='';send('SCRIPT RUN ${fname.replace('.scr','')}');" style="font-size:11px;padding:3px 8px">Run</button>`;
+    sf.appendChild(row);
+    return true;
+  }
+  return false;
+}
+
+// Script .scr upload → send as multiple RFBUF-style lines (not supported natively)
+// Instead we just show how to upload; for now offer file text display
+$('scr-upload').addEventListener('change', async e => {
+  const file = e.target.files[0]; if (!file) return;
+  const name = ($('scr-upload-name').value.trim() || file.name.replace(/\.scr|\.txt/,'')).slice(0,32);
+  const text = await file.text();
+  log(`Script "${name}" loaded locally (${text.split('\n').length} lines). To run, upload to SPIFFS via idf.py and use SCRIPT RUN ${name}.`, 'info');
+  e.target.value = '';
+});
+
+// CLI input with history (up/down arrows)
+$('cli').addEventListener('keydown',e=>{
+  if(e.key==='Enter'){ const c=$('cli').value.trim(); if(c){cliHist.unshift(c);cliIdx=-1;send(c);$('cli').value='';} }
+  else if(e.key==='ArrowUp'){ if(cliIdx+1<cliHist.length){cliIdx++;$('cli').value=cliHist[cliIdx];} e.preventDefault(); }
+  else if(e.key==='ArrowDown'){ if(cliIdx>0){cliIdx--;$('cli').value=cliHist[cliIdx];}else{cliIdx=-1;$('cli').value='';} e.preventDefault(); }
+});
+$('cli-send').addEventListener('click',()=>{
+  const c=$('cli').value.trim();
+  if(c){ cliHist.unshift(c); cliIdx=-1; send(c); $('cli').value=''; }
+});
+
+if(!navigator.bluetooth){ log('Web Bluetooth unsupported: use Chrome/Edge (Android/desktop).','err'); $('conn').disabled=true; }
 on(0);
 </script></body></html>
