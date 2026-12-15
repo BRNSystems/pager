@@ -1,6 +1,7 @@
 package dev.brn.h2pager
 
 import android.graphics.Color
+import android.graphics.Typeface
 import android.graphics.drawable.GradientDrawable
 import android.text.InputType
 import android.view.View
@@ -40,9 +41,13 @@ internal fun MainActivity.sectionLabel(text: String) = TextView(this).apply {
     this.text = text; textSize = 12f
     setTextColor(Color.parseColor("#8b949e"))
     setPadding(0, dp(14), 0, dp(4))
+    tag = SECTION_TAG
 }
 
+internal const val SECTION_TAG = "section"
+
 internal fun MainActivity.divider() = View(this).apply {
+    tag = DIVIDER_TAG
     layoutParams = LinearLayout.LayoutParams(MATCH, dp(1)).also { it.topMargin = dp(10); it.bottomMargin = dp(2) }
     setBackgroundColor(Color.parseColor("#21262d"))
 }
@@ -135,3 +140,70 @@ internal fun MainActivity.promptNum(hint: String, onOk: (String) -> Unit) {
 }
 
 internal fun EditText.str(): String = text.toString().trim()
+
+internal const val DIVIDER_TAG = "divider"
+
+/** A section's reply box: a label (for visibility checks) plus the text view. */
+internal class ReplyBox(val label: View, val view: TextView, val lines: ArrayDeque<String> = ArrayDeque())
+
+/** Command keyword -> section titles whose buttons can issue it. The first
+ *  title whose section is on screen wins (RFPLAY exists on two tabs). */
+internal val REPLY_ROUTES: Map<String, List<String>> = mapOf(
+    "SEND" to listOf("Send a Page"), "MYRIC" to listOf("Send a Page"), "STATUS" to listOf("Send a Page"),
+    "HIST" to listOf("History & Filter"), "RICS" to listOf("History & Filter"),
+    "FILTER" to listOf("History & Filter"), "CLEAR" to listOf("History & Filter"),
+    "SLEEP" to listOf("Power"),
+    "RFWAIT" to listOf("SubGHz Live"), "RFSAVEB" to listOf("SubGHz Live"),
+    "RFSTREAM" to listOf("SubGHz Live", "RF Raw Capture"),
+    "RFPLAY" to listOf("SubGHz Live", "RF Raw Capture"),
+    "RFDECODE" to listOf("SubGHz Live", "RF Raw Capture"),
+    "RFREC" to listOf("Long Recording (to flash, unattended)"),
+    "RFHUNT" to listOf("RF Hunter"),
+    "FREQ" to listOf("Frequency"),
+    "RFCAP" to listOf("RF Raw Capture"), "RFSAVE" to listOf("RF Raw Capture"),
+    "RFCODESEND" to listOf("Fixed-code TX"),
+    "RFLOG" to listOf("RF Logger"), "RFLOGREAD" to listOf("RF Logger"),
+    "RFLOGCLEAR" to listOf("RF Logger"), "RFLOGPLAY" to listOf("RF Logger"),
+    "RFSCAN" to listOf("Frequency Scanner"), "RFFAN" to listOf("Frequency Analyzer"),
+    "RFPRESET" to listOf("CC1101 Modulation Preset"),
+    "RFLS" to listOf("Device Files (.sub / .ook)"), "RFLOAD" to listOf("Device Files (.sub / .ook)"),
+    "RFRM" to listOf("Device Files (.sub / .ook)"), "RFGET" to listOf("Device Files (.sub / .ook)"),
+    "RFPUT" to listOf("Device Files (.sub / .ook)"),
+    "SCRIPT" to listOf("Device Scripts (.scr)"),
+    "RFROLLREPLAY" to listOf("Rolling-code Gimmick Replay"),
+    "RFBRUTE" to listOf("Fixed-code Bruteforce"),
+    "RFCAT" to listOf("rfcat-compatible Bridge"),
+    "BUZZER" to listOf("Buzzer"),
+    "RFTESTSIG" to listOf("RF Test-Signal Generator (SDR testing — NOT jamming)"),
+)
+
+/** Insert a (hidden until used) reply box at the end of every section of a panel. */
+internal fun MainActivity.addReplyBoxes(inner: LinearLayout) {
+    val kids = (0 until inner.childCount).map { inner.getChildAt(it) }
+    var label: TextView? = null
+    var insertAt = 0
+    val out = mutableListOf<Pair<Int, ReplyBox>>()
+    fun close(idx: Int) {
+        val l = label ?: return
+        val tv = TextView(this).apply {
+            setTextColor(Color.parseColor("#c9d1d9")); textSize = 11f
+            typeface = Typeface.MONOSPACE; setPadding(dp(10), dp(8), dp(10), dp(8))
+            background = cardBg(); visibility = View.GONE
+            setTextIsSelectable(true)
+            layoutParams = LinearLayout.LayoutParams(MATCH, ViewGroup.LayoutParams.WRAP_CONTENT)
+                .also { it.topMargin = dp(6) }
+        }
+        val box = ReplyBox(l, tv)
+        replyBoxes[l.text.toString()] = box
+        out += idx to box
+    }
+    kids.forEachIndexed { i, v ->
+        when (v.tag) {
+            SECTION_TAG -> { label = v as TextView }
+            DIVIDER_TAG -> { close(i); label = null }
+        }
+    }
+    close(kids.size)
+    // insert back-to-front so earlier indexes stay valid
+    out.sortedByDescending { it.first }.forEach { (idx, box) -> inner.addView(box.view, idx) }
+}

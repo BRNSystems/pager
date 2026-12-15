@@ -32,12 +32,15 @@ internal fun MainActivity.panel(block: LinearLayout.() -> Unit): View {
         orientation = LinearLayout.VERTICAL
         setPadding(dp(14), dp(10), dp(14), dp(24))
         block()
+        addReplyBoxes(this)
     }
     return ScrollView(this).apply {
         layoutParams = ViewGroup.LayoutParams(MATCH, MATCH)
         addView(inner)
     }
 }
+
+internal val CC_PRESET_NAMES = arrayOf("OOK650","OOK270","FSK9K6","FSK2K4","GFSK9K9","POCSAG")
 
 // ── Log / CLI ──────────────────────────────────────────────────────────
 internal fun MainActivity.buildLogPanel(): View {
@@ -92,6 +95,12 @@ internal fun MainActivity.buildPagerPanel() = panel {
         visibility = View.GONE; background = cardBg()
     }
     addView(sensorCard)
+    pagerInfo = TextView(this@buildPagerPanel).apply {
+        setTextColor(Color.parseColor("#c9d1d9")); textSize = 12f
+        typeface = Typeface.MONOSPACE; setPadding(dp(12), dp(8), dp(12), dp(8))
+        visibility = View.GONE; background = cardBg()
+    }
+    addView(pagerInfo)
     addView(spacer(dp(6)))
 
     addView(sectionLabel("Send a Page"))
@@ -114,13 +123,16 @@ internal fun MainActivity.buildPagerPanel() = panel {
     addView(hrow(
         btn("5 recent",    "HIST 5")     wt 1f,
         btn("20 recent",   "HIST 20")    wt 1f,
-        btn("RIC list",    "RICS")        wt 1f
+        btn("RIC list") { ricsBox.removeAllViews(); collectingRics = true; send("RICS") } wt 1f
     ))
     addView(hrow(
         btn("Filter: ALL", "FILTER ALL") wt 1f,
         btn("Filter: MY",  "FILTER MY")  wt 1f,
-        btn("Clear hist",  "CLEAR")       wt 1f
+        btn("Clear hist") { histBox.removeAllViews(); send("CLEAR") } wt 1f
     ))
+    histBox = LinearLayout(this@buildPagerPanel).apply { orientation = LinearLayout.VERTICAL }
+    ricsBox = LinearLayout(this@buildPagerPanel).apply { orientation = LinearLayout.VERTICAL }
+    addView(histBox); addView(ricsBox)
 
     addView(divider())
     addView(sectionLabel("Power"))
@@ -382,8 +394,9 @@ internal fun MainActivity.buildToolsPanel() = panel {
         "GFSK 9.99 kbps – weather sensors",
         "POCSAG         – pager receive mode"
     )
-    val CC_NAMES = arrayOf("OOK650","OOK270","FSK9K6","FSK2K4","GFSK9K9","POCSAG")
+    val CC_NAMES = CC_PRESET_NAMES
     val presetSpin = spin(CC_LABELS)
+    presetSpinner = presetSpin
     addView(presetSpin)
     addView(hrow(
         primaryBtn("Apply preset") { send("RFPRESET ${CC_NAMES[presetSpin.selectedItemPosition]}") } wt 1f,

@@ -34,6 +34,11 @@ class MainActivity : AppCompatActivity() {
         private val SENSOR_RE    = Regex("""^SENSOR ([A-Z0-9\-]+) (.+)$""")
         private val AUTO_RE      = Regex("""^AUTO(?:-SAVED)? ([A-Z0-9\-]+) ([0-9A-Fa-f]+)""")
         private val HUNT_NEW_RE  = Regex("""^RFHUNT (?:NEW|HIT|UPDATE|R) (\S+) CODE=([0-9A-Fa-f]+)(?:\s+T=(\d+)us)?(?:\s+HITS=(\d+))?""")
+        private val STATUS_RE    = Regex("""^FREQ ([\d.]+) MHZ MYRIC (\d+) FILTER (ALL|MY) BAUD (\d+) HIST (\d+)(?: BAT (\d+)%)?""")
+        private val HIST_RE      = Regex("""^H(\d+) (\d+) (.*)$""")
+        private val RICS_RE      = Regex("""^(\d+) (.+)$""")
+        private val PRESET_RE    = Regex("""^OK PRESET (\S+)""")
+        private val RFCAP_RE     = Regex("""^RFCAP (\d+) (\d+)$""")
         private val RSSI_RE      = Regex("""^RFS WAIT RSSI=(-?\d+)""")
     }
 
@@ -63,10 +68,20 @@ class MainActivity : AppCompatActivity() {
     internal lateinit var connectBtn: Button
     internal lateinit var logView: TextView
     internal lateinit var logScroll: ScrollView
+    // Compact echo of the latest log lines, shown on every tab but Log.
+    internal lateinit var miniLog: TextView
+    private val miniLines = ArrayDeque<String>()
     // pager
     internal lateinit var ricField: EditText
     internal lateinit var msgField: EditText
     internal lateinit var sensorCard: TextView
+    internal lateinit var pagerInfo: TextView
+    internal lateinit var histBox: LinearLayout
+    internal lateinit var ricsBox: LinearLayout
+    internal lateinit var presetSpinner: Spinner
+    internal var collectingRics = false
+    internal val replyBoxes = mutableMapOf<String, ReplyBox>()
+    private var activeReply: ReplyBox? = null
     // capture
     internal lateinit var codeField: EditText
     internal lateinit var txTField: EditText
@@ -151,6 +166,18 @@ class MainActivity : AppCompatActivity() {
         }
         root.addView(contentFrame)
 
+        // ── Mini log strip (latest responses, visible on non-Log tabs) ─────
+        miniLog = TextView(this).apply {
+            setTextColor(Color.parseColor("#8b949e")); textSize = 11f
+            typeface = Typeface.MONOSPACE
+            maxLines = 3; ellipsize = android.text.TextUtils.TruncateAt.END
+            setPadding(dp(12), dp(6), dp(12), dp(6))
+            setBackgroundColor(Color.parseColor("#0d1117"))
+            visibility = View.GONE
+            setOnClickListener { showTab(0) }
+        }
+        root.addView(miniLog)
+
         // ── Bottom tab bar ─────────────────────────────────────────────────
         val tabBar = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
@@ -198,6 +225,7 @@ class MainActivity : AppCompatActivity() {
         tabPanels.getOrNull(currentTab)?.visibility = View.GONE
         tabPanels[idx].visibility = View.VISIBLE
         currentTab = idx
+        miniLog.visibility = if (idx == 0 || miniLines.isEmpty()) View.GONE else View.VISIBLE
         tabButtons.forEachIndexed { i, tv ->
             if (i == idx) {
                 tv.setTextColor(Color.parseColor("#3fb950"))
@@ -387,6 +415,9 @@ class MainActivity : AppCompatActivity() {
 
     internal fun log(line: String) = runOnUiThread {
         logView.append("$line\n")
+        miniLines.addLast(line); while (miniLines.size > 3) miniLines.removeFirst()
+        miniLog.text = miniLines.joinToString("\n")
+        if (currentTab != 0) miniLog.visibility = View.VISIBLE
         logScroll.post { logScroll.fullScroll(ScrollView.FOCUS_DOWN) }
     }
 
@@ -395,6 +426,41 @@ class MainActivity : AppCompatActivity() {
     // ======================================================================
 
     private fun handleLine(line: String) {
+        // ── Replies shown where the user expects them (and filling fields) ──
+        if (collectingRics) RICS_RE.matchEntire(line)?.let { m ->
+            addRicRow(m.groupValues[1], m.groupValues[2]); log(line); return
+        }
+        STATUS_RE.find(line)?.let { m ->
+            val bat = m.groupValues[6].let { if (it.isNotEmpty()) "  ·  BAT $it%" else "" }
+            runOnUiThread {
+                pagerInfo.text = "${m.groupValues[1]} MHz  ·  my RIC ${m.groupValues[2]}  ·  " +
+                    "filter ${m.groupValues[3]}  ·  ${m.groupValues[4]} baud  ·  " +
+                    "${m.groupValues[5]} stored$bat"
+                pagerInfo.visibility = View.VISIBLE
+                syncFrequency(m.groupValues[1])
+            }
+            reply(line); return
+        }
+        HIST_RE.matchEntire(line)?.let { m ->
+            runOnUiThread {
+                if (m.groupValues[1] == "0") histBox.removeAllViews()
+                histBox.addView(listRow("${m.groupValues[2]}  ${m.groupValues[3]}") {
+                    ricField.setText(m.groupValues[2])
+                })
+            }
+            log(line); return
+        }
+        if (line == "EMPTY") {
+            runOnUiThread { histBox.removeAllViews(); histBox.addView(listRow("No stored pages") {}) }
+        }
+        PRESET_RE.find(line)?.let { m ->
+            val idx = CC_PRESET_NAMES.indexOf(m.groupValues[1].uppercase())
+            if (idx >= 0) runOnUiThread { presetSpinner.setSelection(idx) }
+        }
+        RFCAP_RE.matchEntire(line)?.let { m ->
+            val mhz = "%.3f".format(m.groupValues[2].toLong() / 1e6)
+            runOnUiThread { sgzInfo.text = "Captured ${m.groupValues[1]} pulses @ $mhz MHz"; syncFrequency(mhz) }
+        }
         // ── Frequency Analyzer data ────────────────────────────────────────
         FA_LINE_RE.matchEntire(line)?.let { m ->
             faChart.update(m.groupValues[1].toFloat(), m.groupValues[2].toInt()); return
@@ -451,8 +517,8 @@ class MainActivity : AppCompatActivity() {
             return
         }
         // ── RFWAIT signal / timeout ────────────────────────────────────────
-        if (line.startsWith("RFWAIT SIGNAL")) { runOnUiThread { sgzInfo.text = "Signal detected! Capturing…" }; log(line); return }
-        if (line.startsWith("RFWAIT TIMEOUT")) { runOnUiThread { sgzInfo.text = "Timeout — no signal." }; log(line); return }
+        if (line.startsWith("RFWAIT SIGNAL")) { runOnUiThread { sgzInfo.text = "Signal detected! Capturing…" }; reply(line); return }
+        if (line.startsWith("RFWAIT TIMEOUT")) { runOnUiThread { sgzInfo.text = "Timeout — no signal." }; reply(line); return }
         // ── RFS streaming (SubGHz Live feed) ──────────────────────────────
         if (line.startsWith("RFS ")) {
             val parts = line.substringAfter("RFS ").trim().split(' ')
@@ -481,13 +547,13 @@ class MainActivity : AppCompatActivity() {
         // ── Sensor decode ──────────────────────────────────────────────────
         SENSOR_RE.matchEntire(line)?.let {
             runOnUiThread { sensorCard.text = line; sensorCard.visibility = View.VISIBLE }
-            log(line); return
+            reply(line); return
         }
         // ── Auto-decode ────────────────────────────────────────────────────
         AUTO_RE.matchEntire(line)?.let { m ->
             lastProtocol = m.groupValues[1]
             runOnUiThread { setProtoSpinner(m.groupValues[1]); codeField.setText(m.groupValues[2]) }
-            log(line); return
+            reply(line); return
         }
         // ── Fixed-code decode ──────────────────────────────────────────────
         DECODE_RE.find(line)?.let { m ->
@@ -498,7 +564,59 @@ class MainActivity : AppCompatActivity() {
                 txTField.setText(m.groupValues[3])
             }
         }
+        reply(line)
+    }
+
+    /** Log the line and show it in the reply box of the last-used section. */
+    private fun reply(line: String) {
         log(line)
+        val b = activeReply ?: return
+        runOnUiThread {
+            b.lines.addLast(line); while (b.lines.size > 12) b.lines.removeFirst()
+            renderReply(b)
+        }
+    }
+
+    private fun renderReply(b: ReplyBox) {
+        if (b.lines.isEmpty()) { b.view.visibility = View.GONE; return }
+        val sb = android.text.SpannableStringBuilder()
+        b.lines.forEachIndexed { i, l ->
+            if (i > 0) sb.append('\n')
+            val start = sb.length; sb.append(l)
+            val col = when {
+                l.startsWith("ERR") -> "#f85149"
+                l.startsWith("OK") -> "#3fb950"
+                else -> null
+            }
+            if (col != null) sb.setSpan(android.text.style.ForegroundColorSpan(Color.parseColor(col)),
+                start, sb.length, 0)
+        }
+        b.view.text = sb; b.view.visibility = View.VISIBLE
+    }
+
+    private fun addRicRow(ric: String, label: String) = runOnUiThread {
+        ricsBox.addView(listRow("$ric  $label") { ricField.setText(ric) })
+    }
+
+    /** Tappable one-line row used for history / RIC lists. */
+    private fun listRow(text: String, onTap: () -> Unit) = TextView(this).apply {
+        this.text = text; setTextColor(Color.parseColor("#c9d1d9")); textSize = 12f
+        typeface = Typeface.MONOSPACE; setPadding(dp(10), dp(8), dp(10), dp(8))
+        background = cardBg(); setOnClickListener { onTap() }
+        layoutParams = LinearLayout.LayoutParams(MATCH, ViewGroup.LayoutParams.WRAP_CONTENT)
+            .also { it.topMargin = dp(3) }
+    }
+
+    /** Point the frequency selector at what the device reports. */
+    private fun syncFrequency(mhz: String) {
+        val f = mhz.toDoubleOrNull() ?: return
+        val ad = freqSpinner.adapter
+        for (i in 0 until ad.count) {
+            val v = (ad.getItem(i) as String).substringBefore(" ").toDoubleOrNull() ?: continue
+            if (kotlin.math.abs(v - f) < 0.0005) { freqSpinner.setSelection(i); return }
+        }
+        freqSpinner.setSelection(ad.count - 1)       // Custom…
+        freqCustomField.setText(mhz)
     }
 
     private fun handleHuntLine(line: String) {
@@ -548,7 +666,15 @@ class MainActivity : AppCompatActivity() {
     // Thin facade: every button/panel in this app calls send(cmd) the same
     // way regardless of where the BLE link itself lives. internal, not
     // private: called from the UiDsl.kt/Panels.kt extension functions.
-    internal fun send(cmd: String) = ble.send(cmd)
+    internal fun send(cmd: String) {
+        // Route this command's replies to the box under the buttons that sent it.
+        val kw = cmd.trim().substringBefore(' ').uppercase()
+        activeReply = REPLY_ROUTES[kw]?.firstNotNullOfOrNull { t ->
+            replyBoxes[t]?.takeIf { it.label.isShown }
+        }?.also { b -> b.lines.clear(); runOnUiThread { renderReply(b) } }
+        if (!cmd.startsWith("RICS")) collectingRics = false
+        ble.send(cmd)
+    }
 
     override fun onDestroy() {
         super.onDestroy()
