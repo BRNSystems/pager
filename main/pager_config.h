@@ -21,6 +21,9 @@
 #define PIN_BATTERY_ADC     GPIO_NUM_2
 #define PIN_STATUS_LED      GPIO_NUM_13
 #define PIN_NEOPIXEL        GPIO_NUM_8
+/* GPIO22: confirmed free on the ESP32-H2 SuperMini (not a strapping pin,
+ * not in-package flash, not claimed above) -- see README hardware section. */
+#define PIN_BUZZER          GPIO_NUM_22
 
 /*
  * Build-time configuration.
@@ -354,6 +357,164 @@
 #endif
 #ifndef SCRIPT_LINE_MAX
 #define SCRIPT_LINE_MAX         128U
+#endif
+
+/* ------------- Generic CC1101 packet mode + register access ----------- */
+/*
+ * Everything the raw-OOK/fixed-code/logger tools above don't cover: the
+ * CC1101's own hardware packet engine (FIFO, sync-word search, optional
+ * CRC -- see pager_radio.c) and direct register peek/poke/strobe (see
+ * pager_cc1101.c), reachable over BLE as RFPEEK/RFPOKE/RFSTROBE and
+ * RFPKTCFG/RFPKTTX/RFPKTRX. This is the generic/manual tier: no framing
+ * assumptions beyond what you configure, so it is also what the rfcat
+ * bridge below is built on. Still no rolling-code support.
+ */
+#ifndef RF_PKT_ENABLE
+#define RF_PKT_ENABLE            1
+#endif
+#ifndef BLE_ALLOW_RF_PKT
+#define BLE_ALLOW_RF_PKT         1        /* allow RFPEEK/RFPOKE/RFSTROBE/RFPKT* */
+#endif
+
+/* ----------------- Fixed-code keyspace bruteforce (RFBRUTE) ----------- */
+/*
+ * Sequentially transmits every code in a bit range for one fixed-code
+ * protocol (pager_rfcode.c / pager_brute.c) -- testing your own DIP-switch
+ * garage/gate/socket remote's full keyspace. Not usable on rolling codes:
+ * pager_brute_start() refuses any protocol pager_rfcode.c cannot encode.
+ */
+#ifndef RF_BRUTE_ENABLE
+#define RF_BRUTE_ENABLE          1
+#endif
+#ifndef RF_BRUTE_MAX_BITS
+#define RF_BRUTE_MAX_BITS        24U      /* matches PAGER_RFCODE_BITS */
+#endif
+#ifndef RF_BRUTE_DEFAULT_DELAY_MS
+#define RF_BRUTE_DEFAULT_DELAY_MS 150U    /* pacing between codes */
+#endif
+#ifndef BLE_ALLOW_RF_BRUTE
+#define BLE_ALLOW_RF_BRUTE       1        /* allow RFBRUTE */
+#endif
+/*
+ * RFBRUTE DEBRUIJN mode: one continuous transmission whose every N-bit
+ * window is a distinct code (a de Bruijn sequence), instead of 2^N
+ * discrete framed transmissions -- see pager_rfcode.h. Needs a
+ * malloc'd bit buffer (2^bits + bits bytes) and widths buffer
+ * (~2x that in uint16_t), freed right after the one-shot send, so the
+ * practical ceiling here is a memory/time tradeoff, not a protocol
+ * one; pager_rfcode_debruijn_bits() itself allows up to 24 bits as an
+ * absolute sanity ceiling, but this default keeps it fast and modest
+ * on an ESP32-H2's heap.
+ */
+#ifndef RF_BRUTE_DEBRUIJN_MAX_BITS
+#define RF_BRUTE_DEBRUIJN_MAX_BITS 14U     /* 2^14=16384-entry sequence */
+#endif
+
+/* ------------------------------ Buzzer --------------------------------- */
+/* Piezo buzzer on PIN_BUZZER (pager_config.h, top), one LEDC channel.
+ * Used for the incoming-page alert (alongside the existing LED flash) and
+ * for the BUZZER TEST / BUZZER BEEP BLE commands. */
+#ifndef BUZZER_ENABLE
+#define BUZZER_ENABLE            1
+#endif
+#ifndef BUZZER_FREQ_HZ
+#define BUZZER_FREQ_HZ           2700U     /* initial LEDC timer frequency */
+#endif
+#ifndef BUZZER_MAX_MS
+#define BUZZER_MAX_MS            5000U     /* hard cap on any single beep */
+#endif
+#ifndef BUZZER_ALERT_FREQ_HZ
+#define BUZZER_ALERT_FREQ_HZ     2700U     /* incoming-page alert tone */
+#endif
+#ifndef BUZZER_ALERT_MS
+#define BUZZER_ALERT_MS          120U      /* per-chirp duration on alert */
+#endif
+#ifndef BUZZER_CHIRP_FREQ1_HZ
+#define BUZZER_CHIRP_FREQ1_HZ    2700U
+#endif
+#ifndef BUZZER_CHIRP_FREQ2_HZ
+#define BUZZER_CHIRP_FREQ2_HZ    3400U
+#endif
+#ifndef BUZZER_CHIRP_STEP_MS
+#define BUZZER_CHIRP_STEP_MS     90U
+#endif
+#ifndef BUZZER_BUTTON_FEEDBACK_ENABLE
+#define BUZZER_BUTTON_FEEDBACK_ENABLE 0   /* off by default: can get annoying */
+#endif
+#ifndef BLE_ALLOW_BUZZER
+#define BLE_ALLOW_BUZZER         1        /* allow BUZZER TEST/BEEP/OFF */
+#endif
+
+/* ------------------------- RF test-signal generator -------------------- */
+/*
+ * RFTESTSIG: short, bounded reference waveforms (a steady tone, a swept
+ * tone, a pseudo-random burst pattern) for checking YOUR OWN SDR
+ * receiver's AGC/waterfall/demodulator against signal shapes commonly
+ * associated with RF jamming -- NOT a jamming tool. It only ever runs a
+ * single bounded burst (RF_TESTSIG_MAX_S seconds, hard-capped below
+ * regardless of what's asked for) with a mandatory cooldown between runs,
+ * and only after the caller types the literal CONFIRM token, printing a
+ * disclaimer every time. There is no "leave it on" mode.
+ *
+ * Transmitting significant RF energy -- at any power, on any pattern --
+ * is subject to your local spectrum/telecom regulator's rules (e.g. FCC
+ * Part 15 in the US) wherever you operate this hardware, and those rules
+ * are yours to know and follow, not this project's to enforce. This
+ * feature exists for testing receive equipment you own, with a
+ * transmitter you own, where you are legally allowed to transmit; it is
+ * not a substitute for understanding those rules, and it must never be
+ * aimed at interfering with anyone else's equipment or communications.
+ * Off by default; turning it on is an explicit acknowledgment that you,
+ * the operator of this hardware, are solely responsible for how and
+ * where you use it.
+ */
+#ifndef RF_TESTSIG_ENABLE
+#define RF_TESTSIG_ENABLE        0
+#endif
+#ifndef RF_TESTSIG_MAX_S
+#define RF_TESTSIG_MAX_S         5U        /* hard cap per burst */
+#endif
+#ifndef RF_TESTSIG_COOLDOWN_MS
+#define RF_TESTSIG_COOLDOWN_MS   10000U     /* min gap between bursts */
+#endif
+#ifndef RF_TESTSIG_CHIRP_SPAN_HZ
+#define RF_TESTSIG_CHIRP_SPAN_HZ 200000U    /* +-100kHz sweep around freq */
+#endif
+#ifndef RF_TESTSIG_CHIRP_STEPS
+#define RF_TESTSIG_CHIRP_STEPS   20U
+#endif
+#ifndef BLE_ALLOW_RF_TESTSIG
+#define BLE_ALLOW_RF_TESTSIG     1
+#endif
+
+/* --------------------- rfcat-compatible serial bridge ----------------- */
+/*
+ * See pager_rfcat.h for the framing and tools/rfcat_serial_shim.py for
+ * the Python side. Rides the same native USB-Serial/JTAG link as the
+ * console/idf.py monitor -- no second UART, no extra wiring, just the one
+ * USB cable already used to flash and monitor this board. Off at first
+ * boot; toggle at runtime with "RFCAT ON|OFF|STATUS" (menu or BLE).
+ *
+ * Trade-off of sharing the console link instead of a dedicated UART:
+ * while RFCAT is ON, ESP_LOG output on that same link is turned down
+ * (RFCAT_LOG_LEVEL) so plain-text log lines don't land inside a binary
+ * frame; idf.py monitor will go quiet for as long as the bridge runs.
+ * The frame format's 0xAA 0x55 preamble + checksum (pager_rfcat.h) is
+ * also deliberately resynchronizing, so any text that still slips through
+ * is dropped as a bad frame rather than misread. Light sleep is blocked
+ * while RFCAT is on, same as it already is for an active BLE connection.
+ */
+#ifndef RFCAT_ENABLE
+#define RFCAT_ENABLE             1
+#endif
+#ifndef RFCAT_DEFAULT_ENABLE
+#define RFCAT_DEFAULT_ENABLE     0        /* [NVS] */
+#endif
+#ifndef RFCAT_LOG_LEVEL
+#define RFCAT_LOG_LEVEL          ESP_LOG_WARN /* log level while the bridge is active */
+#endif
+#ifndef BLE_ALLOW_RFCAT
+#define BLE_ALLOW_RFCAT          1        /* allow the RFCAT ON|OFF|STATUS command */
 #endif
 
 /* -------------------- OOK binary flash recording --------------------- */

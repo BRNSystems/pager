@@ -511,7 +511,10 @@ class MainActivity : AppCompatActivity() {
         val PROTOCOLS = arrayOf(
             "PRINCETON","NICE-FLO","HT12E","KANGTAI","AIRFORCE","DOITRAND",
             "CAME24","CAME-TWIN","GIBIDI","CLEMSA","NICE24","BETT",
-            "LINEAR","INFRA","SOMMER","FIXED-E","FIXED-F","FIXED-G","FIXED-H","FIXED-I"
+            "LINEAR","INFRA","SOMMER","FIXED-E","FIXED-F","FIXED-G","FIXED-H","FIXED-I",
+            "RCSWITCH3","RCSWITCH5","FIXED-J","FIXED-K","FIXED-L","FIXED-M","FIXED-N",
+            "FIXED-O","FIXED-P","FIXED-Q","FIXED-R","FIXED-S","FIXED-T",
+            "FIXED-U12","FIXED-V12","FIXED-W12"
         )
         protoSpinner = spin(PROTOCOLS)
         codeField    = field("Code (hex)", InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_FLAG_NO_SUGGESTIONS)
@@ -648,6 +651,99 @@ class MainActivity : AppCompatActivity() {
             typeface = Typeface.MONOSPACE; setPadding(dp(8), dp(4), dp(8), dp(4))
         }
         addView(scrOut)
+
+        addView(divider())
+        addView(sectionLabel("Rolling-code Gimmick Replay"))
+        addView(TextView(this@MainActivity).apply {
+            text = "Capture a remote far from the target (RF Raw Capture panel), walk back " +
+                   "in range, then tap below. One radio, no jamming step — this is NOT " +
+                   "RollJam, and a real rolling-code receiver will almost certainly reject " +
+                   "the stale code. Novelty only."
+            setTextColor(Color.parseColor("#8b949e")); textSize = 11f
+            setPadding(dp(8), dp(2), dp(8), dp(6))
+        })
+        addView(hrow(btn("Gimmick replay", "RFROLLREPLAY") wt 1f))
+
+        addView(divider())
+        addView(sectionLabel("Fixed-code Bruteforce"))
+        val bruteProtoField = field("Protocol (e.g. CAME)", InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_FLAG_NO_SUGGESTIONS)
+        val bruteBitsField  = field("Bits (e.g. 12)", InputType.TYPE_CLASS_NUMBER)
+        addView(hrow(chip("Proto"), bruteProtoField wt 2f, chip("Bits"), bruteBitsField wt 1f))
+        addView(hrow(
+            primaryBtn("Start (full range)") {
+                val p = bruteProtoField.str(); val b = bruteBitsField.str()
+                if (p.isEmpty() || b.isEmpty()) { log("Enter protocol and bits"); return@primaryBtn }
+                send("RFBRUTE START $p $b")
+            } wt 1f,
+            btn("Stop",   "RFBRUTE STOP")   wt 1f,
+            btn("Status", "RFBRUTE STATUS") wt 1f
+        ))
+        addView(hrow(
+            btn("De Bruijn (fast, same keyspace)") {
+                val p = bruteProtoField.str(); val b = bruteBitsField.str()
+                if (p.isEmpty() || b.isEmpty()) { log("Enter protocol and bits"); return@btn }
+                send("RFBRUTE DEBRUIJN $p $b")
+            } wt 1f
+        ))
+        addView(TextView(this@MainActivity).apply {
+            text = "De Bruijn streams one continuous transmission covering every code in " +
+                   "the bit range, far fewer bits than framing each code separately — only " +
+                   "works on receivers that compare a continuously-shifting bit window " +
+                   "rather than requiring a fresh sync pulse per code."
+            setTextColor(Color.parseColor("#8b949e")); textSize = 11f
+            setPadding(dp(8), dp(2), dp(8), dp(6))
+        })
+
+        addView(divider())
+        addView(sectionLabel("rfcat-compatible Bridge"))
+        addView(hrow(
+            btn("RFCAT ON",  "RFCAT ON")     wt 1f,
+            btn("RFCAT OFF", "RFCAT OFF")    wt 1f,
+            btn("Status",    "RFCAT STATUS") wt 1f
+        ))
+
+        addView(divider())
+        addView(sectionLabel("Buzzer"))
+        val buzzFreqField = field("Hz", InputType.TYPE_CLASS_NUMBER).apply { hint = "2700" }
+        val buzzMsField   = field("ms", InputType.TYPE_CLASS_NUMBER).apply { hint = "150" }
+        addView(hrow(
+            btn("Test chirp", "BUZZER TEST") wt 1f,
+            chip("Hz"), buzzFreqField wt 1f, chip("ms"), buzzMsField wt 1f,
+            btn("Beep") {
+                val f = buzzFreqField.str().ifEmpty { "2700" }
+                val m = buzzMsField.str()
+                send(if (m.isNotEmpty()) "BUZZER BEEP $f $m" else "BUZZER BEEP $f")
+            } wt 1f,
+            btn("Off", "BUZZER OFF") wt 1f
+        ))
+
+        addView(divider())
+        addView(sectionLabel("RF Test-Signal Generator (SDR testing — NOT jamming)"))
+        addView(TextView(this@MainActivity).apply {
+            text = "For testing YOUR OWN SDR/receiver only. Never aim this at anyone else's " +
+                   "equipment. Broadcasting RF energy is governed by your local spectrum " +
+                   "regulator (e.g. FCC Part 15 in the US) — that's your responsibility, on " +
+                   "your own hardware. Disabled in firmware unless built with " +
+                   "RF_TESTSIG_ENABLE=1."
+            setTextColor(Color.parseColor("#f85149")); textSize = 11f
+            setPadding(dp(8), dp(2), dp(8), dp(6))
+        })
+        val testsigPatternSpin = spin(arrayOf("CW (steady tone)", "CHIRP (swept tone)", "NOISE (random burst)"))
+        val testsigSecsField = field("secs (max 5)", InputType.TYPE_CLASS_NUMBER).apply { hint = "2" }
+        addView(hrow(testsigPatternSpin wt 2f, chip("Secs"), testsigSecsField wt 1f))
+        addView(hrow(
+            btn("Run (confirms)") {
+                val pat = arrayOf("CW", "CHIRP", "NOISE")[testsigPatternSpin.selectedItemPosition]
+                val secs = testsigSecsField.str().ifEmpty { "2" }
+                android.app.AlertDialog.Builder(this@MainActivity)
+                    .setTitle("Transmit $pat test waveform?")
+                    .setMessage("For $secs s, for testing your own SDR/receiver only — never " +
+                                "anyone else's equipment. Broadcasting RF energy is subject to " +
+                                "your local regulations. Continue?")
+                    .setPositiveButton("Transmit") { _, _ -> send("RFTESTSIG $pat $secs CONFIRM") }
+                    .setNegativeButton("Cancel", null).show()
+            } wt 1f
+        ))
 
         addView(divider())
         addView(sectionLabel("Settings"))

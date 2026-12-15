@@ -33,6 +33,7 @@
 #include "esp_log.h"
 #include "esp_attr.h"
 #include "esp_sleep.h"
+#include "esp_random.h"
 
 #include "driver/gpio.h"
 #include "driver/spi_master.h"
@@ -44,11 +45,16 @@
 #include "nvs_flash.h"
 #include "esp_spiffs.h"
 #include "pager_ble.h"
+#include "pager_brute.h"
+#include "pager_buzzer.h"
+#include "pager_cc1101.h"
 #include "pager_config.h"
 #include "pager_manchester.h"
 #include "pager_sensor.h"
 #include "pager_ook.h"
 #include "pager_presets.h"
+#include "pager_radio.h"
+#include "pager_rfcat.h"
 #include "pager_rfcode.h"
 #include "pager_tx.h"
 #include "pocsag_bch.h"
@@ -59,6 +65,7 @@ static const char *TAG = "pager";
 #define FREQ_NVS_KEY "freq_hz"
 #define FILTER_NVS_KEY "monitor"
 #define BLE_NVS_KEY "ble_en"
+#define RFCAT_NVS_KEY "rfcat_en"
 static void setting_save_u32(const char *key, uint32_t value);
 static void setting_save_u8(const char *key, uint8_t value);
 
@@ -116,17 +123,6 @@ static esp_err_t spi_tx(spi_device_handle_t dev,
     return spi_device_polling_transmit(dev, &t);
 }
 
-static esp_err_t spi_txrx(spi_device_handle_t dev,
-                          const uint8_t *tx, uint8_t *rx, size_t len)
-{
-    spi_transaction_t t = {
-        .length = len * 8,
-        .tx_buffer = tx,
-        .rx_buffer = rx,
-    };
-    return spi_device_polling_transmit(dev, &t);
-}
-
 static void setup_spi(void)
 {
     spi_bus_config_t bus = {
@@ -156,141 +152,12 @@ static void setup_spi(void)
     ESP_ERROR_CHECK(spi_bus_add_device(SPI_HOST_USED, &oled_cfg, &oled_dev));
 }
 
-/* ------------------------------- CC1101 ------------------------------- */
-
-static void cc_write(uint8_t reg, uint8_t val)
-{
-    uint8_t b[2] = { reg, val };
-    ESP_ERROR_CHECK(spi_tx(cc_dev, b, sizeof(b)));
-}
-
-static uint8_t cc_read_status(uint8_t reg)
-{
-    uint8_t tx[2] = { (uint8_t)(reg | 0xC0), 0 };
-    uint8_t rx[2] = { 0 };
-    ESP_ERROR_CHECK(spi_txrx(cc_dev, tx, rx, sizeof(tx)));
-    return rx[1];
-}
-
-static void cc_strobe(uint8_t cmd)
-{
-    ESP_ERROR_CHECK(spi_tx(cc_dev, &cmd, 1));
-}
-
-/* CC1101 frequency word: FREQ = RF * 2^16 / crystal frequency. */
-static uint32_t cc1101_set_frequency(uint32_t frequency_hz)
-{
-    uint64_t numerator = ((uint64_t)frequency_hz << 16) +
-                         (CC1101_XTAL_HZ / 2U);
-    uint32_t word = (uint32_t)(numerator / CC1101_XTAL_HZ);
-
-    cc_write(0x0D, (uint8_t)(word >> 16));
-    cc_write(0x0E, (uint8_t)(word >> 8));
-    cc_write(0x0F, (uint8_t)word);
-
-    return (uint32_t)(((uint64_t)word * CC1101_XTAL_HZ + 32768U) >> 16);
-}
-
-static void cc1101_init(void)
-{
-    ESP_LOGI(TAG, "Resetting CC1101");
-    cc_strobe(0x30);                 /* SRES */
-    vTaskDelay(pdMS_TO_TICKS(10));
-
-    /*
-     * Async serial output on GDO0. Packet engine is bypassed.
-    * MDMCFG4/3 select a wide receiver bandwidth and a 1200-baud
-    * modem rate; software validates the POCSAG preamble rate.
-     */
-    const uint8_t regs[][2] = {
-        {0x00, 0x0D},                 /* IOCFG2 */
-        {0x01, 0x2E},                 /* IOCFG1 */
-        {0x02, 0x0D},                 /* IOCFG0: async data */
-        {0x06, 0xFF},                 /* PKTLEN */
-        {0x07, 0x04},                 /* PKTCTRL1 */
-        {0x08, 0x32},                 /* PKTCTRL0: async serial */
-        {0x0B, 0x06},                 /* FSCTRL1 */
-        {0x0C, 0x00},                 /* FSCTRL0 */
-        {0x10, CC1101_MDMCFG4},        /* MDMCFG4: 1200 baud, wide channel BW */
-        {0x11, CC1101_MDMCFG3},        /* MDMCFG3 */
-        {0x12, 0x00},                 /* MDMCFG2: 2-FSK */
-        {0x13, 0x22},                 /* MDMCFG1 */
-        {0x14, 0xF8},                 /* MDMCFG0 */
-        {0x15, CC1101_DEVIATN},        /* DEVIATN */
-        {0x18, 0x18},                 /* MCSM0 */
-        {0x19, 0x16},                 /* FOCCFG */
-        {0x1A, 0x6C},                 /* BSCFG */
-        {0x1B, 0x43},                 /* AGCCTRL2 */
-        {0x1C, 0x40},                 /* AGCCTRL1 */
-        {0x1D, 0x91},                 /* AGCCTRL0 */
-    };
-
-    for (size_t i = 0; i < sizeof(regs) / sizeof(regs[0]); i++)
-        cc_write(regs[i][0], regs[i][1]);
-
-    uint32_t actual_hz = cc1101_set_frequency(radio_frequency_hz);
-    ESP_LOGI(TAG, "RF target=%lu Hz, actual=%lu Hz, crystal=%lu Hz",
-             (unsigned long)radio_frequency_hz,
-             (unsigned long)actual_hz,
-             (unsigned long)CC1101_XTAL_HZ);
-
-    cc_strobe(0x33);                 /* SCAL */
-    vTaskDelay(pdMS_TO_TICKS(5));
-    cc_strobe(0x3A);                 /* SFRX */
-    cc_strobe(0x34);                 /* SRX */
-
-    ESP_LOGI(TAG, "CC1101 PARTNUM=0x%02X VERSION=0x%02X",
-             cc_read_status(0x30), cc_read_status(0x31));
-}
-
-static void cc1101_retune(uint32_t frequency_hz)
-{
-    cc_strobe(0x36);                 /* SIDLE */
-    cc_strobe(0x3A);                 /* SFRX */
-    radio_frequency_hz = cc1101_set_frequency(frequency_hz);
-    cc_strobe(0x33);                 /* SCAL */
-    vTaskDelay(pdMS_TO_TICKS(5));
-    cc_strobe(0x34);                 /* SRX */
-    setting_save_u32(FREQ_NVS_KEY, radio_frequency_hz);
-    ESP_LOGI(TAG, "Receiver tuned to %lu Hz",
-             (unsigned long)radio_frequency_hz);
-}
-
-/* CC1101 register presets for different modulation modes. */
-typedef struct {
-    const char *name;
-    uint8_t mdmcfg4; /* BW + DRATE_E */
-    uint8_t mdmcfg3; /* DRATE_M */
-    uint8_t mdmcfg2; /* modulation / sync */
-    uint8_t deviatn;
-    uint8_t pktctrl0; /* 0x32=async, 0x00=packet */
-} cc_preset_t;
-static const cc_preset_t cc_presets[] = {
-    {"OOK650",  0x17, 0x32, 0x30, 0x00, 0x32},  /* OOK 650 kHz BW (Flipper OOK650) */
-    {"OOK270",  0x67, 0x32, 0x30, 0x00, 0x32},  /* OOK 270 kHz BW (Flipper OOK270) */
-    {"FSK9K6",  0x27, 0xCA, 0x02, 0x15, 0x32},  /* 2-FSK 9600 baud async */
-    {"FSK2K4",  0x96, 0x83, 0x02, 0x15, 0x32},  /* 2-FSK 2400 baud async */
-    {"GFSK9K9", 0xC8, 0x93, 0x12, 0x34, 0x32},  /* Gaussian FSK 9.99 kbps (sensors, Oregon v3) */
-    {"POCSAG",  CC1101_MDMCFG4, CC1101_MDMCFG3, 0x00, CC1101_DEVIATN, 0x32},
-};
-#define CC_PRESET_COUNT (sizeof(cc_presets) / sizeof(cc_presets[0]))
-
-static void cc1101_apply_preset(unsigned idx)
-{
-    if (idx >= CC_PRESET_COUNT)
-        return;
-    const cc_preset_t *p = &cc_presets[idx];
-    cc_strobe(0x36);            /* SIDLE */
-    cc_write(0x08, p->pktctrl0);
-    cc_write(0x10, p->mdmcfg4);
-    cc_write(0x11, p->mdmcfg3);
-    cc_write(0x12, p->mdmcfg2);
-    cc_write(0x15, p->deviatn);
-    cc_strobe(0x33);            /* SCAL */
-    vTaskDelay(pdMS_TO_TICKS(5));
-    cc_strobe(0x34);            /* SRX */
-    ESP_LOGI(TAG, "CC1101 preset applied: %s", p->name);
-}
+/* ------------------------------- CC1101 -------------------------------
+ * Register/strobe driver, frequency word, named modem presets: all in
+ * pager_cc1101.c/.h now. main.c binds it to cc_dev once in app_main() and
+ * calls cc_write/cc_read_status/cc_strobe/cc1101_set_frequency/
+ * cc1101_init/cc1101_retune/cc1101_apply_preset exactly as before.
+ * ------------------------------------------------------------------- */
 
 /* ------------------------------ SSD1306 ------------------------------ */
 
@@ -524,6 +391,9 @@ static unsigned history_cursor;
 static bool monitor_mode = MONITOR_MODE_DEFAULT;
 static bool ble_enabled = BLE_DEFAULT_ENABLE;
 static uint32_t ble_shown_passkey;
+#if RFCAT_ENABLE
+static bool rfcat_wanted = RFCAT_DEFAULT_ENABLE; /* persisted; actual state is pager_rfcat_active() */
+#endif
 #if RF_RAW_ENABLE && RF_LOG_ENABLE
 static bool rf_log_active; /* blocks light sleep; see ui_allows_light_sleep() */
 #endif
@@ -558,6 +428,33 @@ static uint32_t fa_center_hz;
 static uint32_t fa_step_hz;
 static uint32_t rf_fa_saved_freq;
 #endif
+
+/* True if some other RF tool already owns the CC1101 for an extended
+ * run -- the same "stop that first" rule the logger/hunt/FA/stream tools
+ * already enforce on each other, now also covering the new generic
+ * packet/bruteforce/rfcat-bridge commands below. Script-engine lines
+ * aren't included here: the script itself dispatches ordinary commands,
+ * which already check this on their own. */
+static bool radio_tool_busy(void)
+{
+    return false
+#if RF_RAW_ENABLE && RF_LOG_ENABLE
+        || rf_log_active
+#endif
+#if RF_RAW_ENABLE
+        || rf_stream_active || rf_rec_active
+#endif
+#if FA_BINS > 0
+        || rf_fa_active
+#endif
+#if RF_HUNT_ENABLE && RF_PRINCETON_ENABLE
+        || rf_hunt_active
+#endif
+#if RF_BRUTE_ENABLE
+        || pager_brute_active()
+#endif
+        ;
+}
 
 static unsigned ui_screen;
 static unsigned menu_cursor;
@@ -711,6 +608,10 @@ static void history_storage_init(void)
     uint8_t saved_flag;
     if (nvs_get_u8(history_nvs, FILTER_NVS_KEY, &saved_flag) == ESP_OK)
         monitor_mode = saved_flag != 0U;
+#if RFCAT_ENABLE
+    if (nvs_get_u8(history_nvs, RFCAT_NVS_KEY, &saved_flag) == ESP_OK)
+        rfcat_wanted = saved_flag != 0U;
+#endif
     if (nvs_get_u8(history_nvs, BLE_NVS_KEY, &saved_flag) == ESP_OK)
         ble_enabled = saved_flag != 0U;
 
@@ -1053,7 +954,7 @@ static void ui_draw_tx(void)
     oled_text(0, 55, POCSAG_TX_ENABLE ? tx_status_text : "TX OFF IN BUILD CONFIG");
 }
 
-#define RF_ACTION_COUNT 5U
+#define RF_ACTION_COUNT 8U
 static const char *rf_action_label(unsigned index)
 {
 #if !RF_RAW_ENABLE
@@ -1071,6 +972,19 @@ static const char *rf_action_label(unsigned index)
     case 2: return "REPLAY LAST SCAN";
     case 3: return "VIEW SAVED LOG";
     case 4: return "CLEAR SAVED LOG";
+    case 5: return "GIMMICK ROLL REPLAY";
+    case 6:
+#if RFCAT_ENABLE
+        return pager_rfcat_active() ? "RFCAT: STOP" : "RFCAT: START";
+#else
+        return "RFCAT: NOT BUILT";
+#endif
+    case 7:
+#if BUZZER_ENABLE
+        return "BUZZER TEST";
+#else
+        return "BUZZER: NOT BUILT";
+#endif
     default: return "";
     }
 #endif /* RF_RAW_ENABLE */
@@ -1236,7 +1150,8 @@ static void ui_long_press(void)
         return;
     }
     if (ui_screen == UI_TUNE) {
-        cc1101_retune(tune_candidate_hz);
+        radio_frequency_hz = cc1101_retune(tune_candidate_hz);
+        setting_save_u32(FREQ_NVS_KEY, radio_frequency_hz);
         ui_screen = UI_MENU;
         ui_render();
         return;
@@ -1439,6 +1354,9 @@ static void ui_start_own_page_alert(void)
     page_alert_until = now + pdMS_TO_TICKS(OWN_PAGE_ALERT_MS);
     alert_toggle_at = now;
     alert_led_on = false;
+#if BUZZER_ENABLE
+    pager_buzzer_chirp();
+#endif
 }
 
 static void ui_start_display_flash(void)
@@ -1957,6 +1875,12 @@ static bool ui_allows_light_sleep(TickType_t now)
 #if SCRIPT_ENABLE
         sct.active ||
 #endif
+#if RF_BRUTE_ENABLE
+        pager_brute_active() ||
+#endif
+#if RFCAT_ENABLE
+        pager_rfcat_active() ||
+#endif
         message_active || batch_locked ||
         (int32_t)(now - page_alert_until) < 0 ||
         now - ui_last_activity < pdMS_TO_TICKS(OLED_IDLE_OFF_MS))
@@ -2229,6 +2153,17 @@ static bool rf_raw_report_decode(void)
         any = true;
     }
 #endif
+    if (!any) {
+        /* Nothing matched a fixed-code/Manchester/sensor protocol: check
+         * whether the shape of the capture suggests a rolling code instead
+         * of noise, so "NO MATCH" doesn't get read as "try capturing
+         * again". Detection only -- no attempt to replay or predict it. */
+        char reason[64];
+        if (pager_rfcode_rolling_hint(rf_raw_widths, rf_raw_count, reason, sizeof(reason))) {
+            pager_ble_printf("ROLLING CODE SUSPECTED (%s)\n", reason);
+            any = true;
+        }
+    }
     return any;
 }
 
@@ -2536,6 +2471,22 @@ static void rf_hunt_print_results(void)
 
 #endif /* RF_HUNT_ENABLE && RF_PRINCETON_ENABLE */
 
+#if RF_BRUTE_ENABLE && RF_PRINCETON_ENABLE
+/* pager_brute.c's send callback: encode one code in the named fixed-code
+ * protocol and transmit it, exactly like RFCODESEND does for a single
+ * code. */
+static void rf_brute_send(const char *protocol, uint32_t code,
+                          uint32_t pulse_us, unsigned repeats, uint32_t freq_hz)
+{
+    static uint16_t widths[RF_PRINCETON_MAX_REPEATS * 70U];
+    size_t count = pager_rfcode_encode(protocol, code, pulse_us, repeats,
+                                       widths, sizeof(widths) / sizeof(widths[0]));
+    if (!count)
+        return;
+    pager_ook_transmit(cc_dev, PIN_CC1101_GDO0, freq_hz, widths, count);
+}
+#endif
+
 /* =====================================================================
  * Script engine — coroutine executed one line per main-loop tick
  * ===================================================================== */
@@ -2771,8 +2722,14 @@ static void rf_tools_execute(void)
             break;
         }
 #endif
-        snprintf(rf_status_text, sizeof(rf_status_text), "%u PULSES, NO MATCH",
-                 (unsigned)rf_raw_count);
+        {
+            char reason[48];
+            if (pager_rfcode_rolling_hint(rf_raw_widths, rf_raw_count, reason, sizeof(reason)))
+                strlcpy(rf_status_text, "ROLLING CODE?", sizeof(rf_status_text));
+            else
+                snprintf(rf_status_text, sizeof(rf_status_text), "%u PULSES, NO MATCH",
+                         (unsigned)rf_raw_count);
+        }
         break;
     }
     case 2:
@@ -2804,6 +2761,52 @@ static void rf_tools_execute(void)
         strlcpy(rf_status_text, "LOG CLEARED", sizeof(rf_status_text));
 #else
         strlcpy(rf_status_text, "LOGGER NOT BUILT", sizeof(rf_status_text));
+#endif
+        break;
+    case 5:
+        /* Gimmick rolling-code replay -- see RFROLLREPLAY's comment.
+         * Mechanically identical to case 2 (replay last capture); this
+         * entry exists so the one-button menu is honest about what it's
+         * doing instead of silently reusing "REPLAY LAST SCAN" for a
+         * capture that was already flagged as rolling-shaped. */
+        if (!rf_raw_count) {
+            strlcpy(rf_status_text, "NOTHING TO REPLAY", sizeof(rf_status_text));
+            break;
+        }
+        strlcpy(rf_status_text, "GIMMICK: NOT ROLLJAM", sizeof(rf_status_text));
+        ui_render();
+        rf_raw_begin();
+        esp_err_t rerr = pager_ook_transmit(cc_dev, PIN_CC1101_GDO0,
+                                            rf_raw_freq_hz, rf_raw_widths,
+                                            rf_raw_count);
+        rf_raw_end();
+        strlcpy(rf_status_text, rerr == ESP_OK ? "SENT (PROBABLY REJECTED)" : "SEND FAILED",
+                sizeof(rf_status_text));
+        break;
+    case 6:
+#if RFCAT_ENABLE
+        if (pager_rfcat_active()) {
+            pager_rfcat_stop();
+            rfcat_wanted = false;
+            setting_save_u8(RFCAT_NVS_KEY, 0U);
+            strlcpy(rf_status_text, "RFCAT OFF", sizeof(rf_status_text));
+        } else if (pager_rfcat_start()) {
+            rfcat_wanted = true;
+            setting_save_u8(RFCAT_NVS_KEY, 1U);
+            strlcpy(rf_status_text, "RFCAT ON", sizeof(rf_status_text));
+        } else {
+            strlcpy(rf_status_text, "RFCAT START FAILED", sizeof(rf_status_text));
+        }
+#else
+        strlcpy(rf_status_text, "RFCAT NOT BUILT", sizeof(rf_status_text));
+#endif
+        break;
+    case 7:
+#if BUZZER_ENABLE
+        pager_buzzer_chirp();
+        strlcpy(rf_status_text, "BUZZER TEST", sizeof(rf_status_text));
+#else
+        strlcpy(rf_status_text, "BUZZER NOT BUILT", sizeof(rf_status_text));
 #endif
         break;
     }
@@ -2908,6 +2911,7 @@ static void ble_handle_command(char *line)
                        "RFFAN START|STOP|STATUS [center_MHz] [step_kHz] [BLE]\n"
 #if RF_RAW_ENABLE && BLE_ALLOW_RF_RAW
                        "RFCAP [ms] [MHz] | RFPLAY [MHz] [secs] | RFSEND <MHz> <w,w,...>\n"
+                       "RFROLLREPLAY [MHz]  (gimmick replay of last capture, NOT RollJam)\n"
                        "RFSTREAM START|STOP [MHz] [SAVE [name]]  -- BLE stream, opt. save .ook\n"
                        "RFREC START [name] [MHz] | RFREC STOP | RFREC STATUS  -- flash+BLE\n"
                        "RFWAIT [timeout_s] [cap_ms] [MHz] [SAVE [name]]  -- wait for carrier\n"
@@ -2926,6 +2930,25 @@ static void ble_handle_command(char *line)
                        "RFLOGPLAY [n] [secs]\n"
 #endif
 #endif
+#endif
+#if RF_BRUTE_ENABLE && BLE_ALLOW_RF_BRUTE && RF_PRINCETON_ENABLE
+                       "RFBRUTE START <proto> <bits> [start] [end] [T us] [delay_ms] [MHz]\n"
+                       "        | DEBRUIJN <proto> <bits> [T us] [MHz] | STOP | STATUS\n"
+#endif
+#if RF_PKT_ENABLE && BLE_ALLOW_RF_PKT
+                       "RFPEEK <reg> | RFPOKE <reg> <val> | RFSTROBE <cmd>\n"
+                       "RFPKTCFG <2FSK|GFSK|ASK|4FSK|MSK> <drate> <chanbw> <sync hex> <maxlen> [MHz]\n"
+                       "RFPKTTX <hex> | RFPKTRX [timeout_ms]\n"
+#endif
+#if RFCAT_ENABLE && BLE_ALLOW_RFCAT
+                       "RFCAT ON|OFF|STATUS  -- rfcat-compatible bridge on the USB console link\n"
+#endif
+#if RF_TESTSIG_ENABLE && BLE_ALLOW_RF_TESTSIG
+                       "RFTESTSIG <CW|CHIRP|NOISE> <secs> CONFIRM [MHz]  -- SDR test waveforms,\n"
+                       "   NOT for jamming; disabled at build time unless RF_TESTSIG_ENABLE=1\n"
+#endif
+#if BUZZER_ENABLE && BLE_ALLOW_BUZZER
+                       "BUZZER TEST | BEEP <freq_hz> [ms] | OFF\n"
 #endif
                        );
     } else if (!strcmp(line, "STATUS")) {
@@ -2961,7 +2984,8 @@ static void ble_handle_command(char *line)
                              (unsigned long)(TUNE_MAX_HZ / 1000000UL));
             return;
         }
-        cc1101_retune(hz);
+        radio_frequency_hz = cc1101_retune(hz);
+        setting_save_u32(FREQ_NVS_KEY, radio_frequency_hz);
         reset_receiver_after_wake();
         ble_cmd_status();
     } else if (!strcmp(line, "MYRIC")) {
@@ -3095,6 +3119,56 @@ static void ble_handle_command(char *line)
                              play_times != 1U ? "S" : "");
         else
             pager_ble_send("ERR PLAY FAILED\n");
+    } else if (!strcmp(line, "RFROLLREPLAY")) {
+        /*
+         * Explicitly-labeled gimmick: capture a remote press out of range
+         * of the receiver (RFCAP, far from the door/gate/car), walk back
+         * within range later, then RFROLLREPLAY to transmit that exact
+         * same captured frame. This is NOT RollJam -- RollJam needs a
+         * second radio to jam the receiver while capturing so the real
+         * code never reaches it, then replay that *unused* code later.
+         * This project has one CC1101, so there's no jamming step: the
+         * frame it replays is simply the stale one the remote already
+         * sent, which almost all real rolling-code receivers reject
+         * outright because its counter has already been consumed (or a
+         * newer one seen since). It is offered anyway because "press
+         * far away, trigger later" is a fun, harmless party trick to try
+         * -- just not a working attack, and the firmware says so instead
+         * of pretending otherwise.
+         */
+#if RF_LOG_ENABLE
+        if (rf_log_active) {
+            pager_ble_send("ERR LOGGER IS RUNNING, RFLOG OFF FIRST\n");
+            return;
+        }
+#endif
+        if (!rf_raw_count) {
+            pager_ble_send("ERR NO CAPTURE YET (RFCAP first)\n");
+            return;
+        }
+        uint32_t freq_hz = 0;
+        if (args && *args && !parse_frequency(args, &freq_hz)) {
+            pager_ble_send("ERR USAGE: RFROLLREPLAY [MHz]\n");
+            return;
+        }
+        char reason[80];
+        bool looks_rolling = pager_rfcode_rolling_hint(rf_raw_widths, rf_raw_count,
+                                                        reason, sizeof(reason));
+        pager_ble_send("GIMMICK REPLAY -- NOT ROLLJAM, NO JAMMING, ONE RADIO ONLY.\n"
+                       "THIS REPLAYS A STALE CODE AND WILL ALMOST CERTAINLY BE\n"
+                       "REJECTED BY A REAL ROLLING-CODE RECEIVER. NOVELTY ONLY.\n");
+        if (looks_rolling)
+            pager_ble_printf("CAPTURE LOOKS LIKE: %s\n", reason);
+        else
+            pager_ble_send("CAPTURE DOES NOT EVEN LOOK ROLLING-SHAPED -- "
+                           "REPLAYING IT ANYWAY.\n");
+        rf_raw_begin();
+        uint32_t play_freq = freq_hz ? freq_hz : rf_raw_freq_hz;
+        esp_err_t err = pager_ook_transmit(cc_dev, PIN_CC1101_GDO0, play_freq,
+                                           rf_raw_widths, rf_raw_count);
+        rf_raw_end();
+        pager_ble_send(err == ESP_OK ? "OK SENT (probably rejected, as warned)\n"
+                                     : "ERR SEND FAILED\n");
     } else if (!strcmp(line, "RFSEND")) {
 #if RF_LOG_ENABLE
         if (rf_log_active) {
@@ -4086,18 +4160,18 @@ static void ble_handle_command(char *line)
         /* Apply a CC1101 register preset.  RFPRESET alone lists available presets. */
         if (!args || !*args) {
             char plist[128] = "";
-            for (size_t pi = 0; pi < CC_PRESET_COUNT; pi++) {
+            for (unsigned pi = 0; pi < cc1101_preset_count(); pi++) {
                 if (pi) strlcat(plist, ",", sizeof(plist));
-                strlcat(plist, cc_presets[pi].name, sizeof(plist));
+                strlcat(plist, cc1101_preset_name(pi), sizeof(plist));
             }
             pager_ble_printf("PRESETS: %s\n", plist);
         } else {
             bool found_p = false;
-            for (size_t pi = 0; pi < CC_PRESET_COUNT; pi++) {
-                if (!strcasecmp(args, cc_presets[pi].name)) {
-                    cc1101_apply_preset((unsigned)pi);
+            for (unsigned pi = 0; pi < cc1101_preset_count(); pi++) {
+                if (!strcasecmp(args, cc1101_preset_name(pi))) {
+                    cc1101_apply_preset(pi);
                     reset_receiver_after_wake();
-                    pager_ble_printf("OK PRESET %s\n", cc_presets[pi].name);
+                    pager_ble_printf("OK PRESET %s\n", cc1101_preset_name(pi));
                     found_p = true;
                     break;
                 }
@@ -4167,6 +4241,365 @@ static void ble_handle_command(char *line)
 #else
         pager_ble_send("ERR FA NOT BUILT\n");
 #endif
+#if RF_PKT_ENABLE && BLE_ALLOW_RF_PKT
+    } else if (!strcmp(line, "RFPEEK")) {
+        uint32_t addr;
+        if (radio_tool_busy()) { pager_ble_send("ERR BUSY, STOP THE RUNNING RF TOOL FIRST\n"); return; }
+        if (!args || !parse_u32(args, 0x3FU, &addr)) {
+            pager_ble_send("ERR USAGE: RFPEEK <reg 0-63>\n");
+            return;
+        }
+        pager_ble_printf("PEEK %02lX=%02X\n", (unsigned long)addr,
+                         pager_radio_peek((uint8_t)addr));
+    } else if (!strcmp(line, "RFPOKE")) {
+        if (radio_tool_busy()) { pager_ble_send("ERR BUSY, STOP THE RUNNING RF TOOL FIRST\n"); return; }
+        char *val_s = args ? strchr(args, ' ') : NULL;
+        uint32_t addr, val;
+        if (val_s) *val_s++ = '\0';
+        if (!args || !val_s || !parse_u32(args, 0x3FU, &addr) || !parse_u32(val_s, 0xFFU, &val)) {
+            pager_ble_send("ERR USAGE: RFPOKE <reg 0-63> <value 0-255>\n");
+            return;
+        }
+        pager_radio_poke((uint8_t)addr, (uint8_t)val);
+        pager_ble_send("OK\n");
+    } else if (!strcmp(line, "RFSTROBE")) {
+        uint32_t cmdb;
+        if (radio_tool_busy()) { pager_ble_send("ERR BUSY, STOP THE RUNNING RF TOOL FIRST\n"); return; }
+        if (!args || !parse_u32(args, 0xFFU, &cmdb)) {
+            pager_ble_send("ERR USAGE: RFSTROBE <strobe byte, hex or dec>\n");
+            return;
+        }
+        pager_radio_strobe((uint8_t)cmdb);
+        pager_ble_printf("OK MARCSTATE=%02X\n", cc_read_status(CC1101_REG_MARCSTATE) & 0x1FU);
+    } else if (!strcmp(line, "RFPKTCFG")) {
+        /* RFPKTCFG <2fsk|gfsk|ask|4fsk|msk> <drate> <chanbw> <sync_hex> <len> [MHz] */
+        if (radio_tool_busy()) { pager_ble_send("ERR BUSY, STOP THE RUNNING RF TOOL FIRST\n"); return; }
+        char *toks[6] = {0};
+        char *tok = args;
+        unsigned nt = 0;
+        while (tok && *tok && nt < 6U) {
+            toks[nt++] = tok;
+            char *next = strchr(tok, ' ');
+            if (next) *next++ = '\0';
+            tok = next;
+        }
+        uint32_t drate, chanbw, sync, plen, freq_hz = 0;
+        cc1101_modulation_t mod = CC1101_MOD_2FSK;
+        bool ok = nt >= 5U;
+        if (ok) {
+            if (!strcasecmp(toks[0], "2FSK")) mod = CC1101_MOD_2FSK;
+            else if (!strcasecmp(toks[0], "GFSK")) mod = CC1101_MOD_GFSK;
+            else if (!strcasecmp(toks[0], "ASK") || !strcasecmp(toks[0], "OOK")) mod = CC1101_MOD_ASK_OOK;
+            else if (!strcasecmp(toks[0], "4FSK")) mod = CC1101_MOD_4FSK;
+            else if (!strcasecmp(toks[0], "MSK")) mod = CC1101_MOD_MSK;
+            else ok = false;
+        }
+        ok = ok && parse_u32(toks[1], 500000U, &drate) &&
+             parse_u32(toks[2], 800000U, &chanbw) &&
+             parse_hex_u32(toks[3], 0xFFFFU, &sync) &&
+             parse_u32(toks[4], 61U, &plen);
+        if (ok && nt >= 6U)
+            ok = parse_frequency(toks[5], &freq_hz);
+        if (!ok) {
+            pager_ble_send("ERR USAGE: RFPKTCFG <2FSK|GFSK|ASK|4FSK|MSK> <drate> <chanbw> <sync hex> <maxlen> [MHz]\n");
+            return;
+        }
+        pager_radio_packet_cfg_t cfg = {
+            .modulation = mod, .freq_hz = freq_hz, .drate_hz = drate,
+            .chanbw_hz = chanbw, .deviation_hz = 47000U, .sync_word = (uint16_t)sync,
+            .use_sync = true, .use_crc = true, .fixed_length = false,
+            .packet_len = (uint8_t)plen,
+        };
+        pager_radio_packet_configure(&cfg);
+        pager_ble_send("OK PKTCFG\n");
+    } else if (!strcmp(line, "RFPKTTX")) {
+        /* RFPKTTX <hex bytes, no spaces> */
+        if (radio_tool_busy()) { pager_ble_send("ERR BUSY, STOP THE RUNNING RF TOOL FIRST\n"); return; }
+        if (!args || !*args || (strlen(args) & 1U) || strlen(args) > 122U) {
+            pager_ble_send("ERR USAGE: RFPKTTX <even-length hex, <=122 chars>\n");
+            return;
+        }
+        uint8_t data[61];
+        size_t n = 0;
+        for (char *h = args; *h; h += 2, n++) {
+            uint32_t byte;
+            char two[3] = { h[0], h[1], 0 };
+            if (!parse_hex_u32(two, 0xFFU, &byte)) {
+                pager_ble_send("ERR BAD HEX\n");
+                return;
+            }
+            data[n] = (uint8_t)byte;
+        }
+        bool ok = pager_radio_packet_tx(data, (uint8_t)n, 2000U);
+        pager_ble_send(ok ? "OK SENT\n" : "ERR SEND FAILED\n");
+    } else if (!strcmp(line, "RFPKTRX")) {
+        uint32_t timeout_ms = 1000U;
+        if (radio_tool_busy()) { pager_ble_send("ERR BUSY, STOP THE RUNNING RF TOOL FIRST\n"); return; }
+        if (args && *args && !parse_u32(args, 60000U, &timeout_ms)) {
+            pager_ble_send("ERR USAGE: RFPKTRX [timeout_ms]\n");
+            return;
+        }
+        uint8_t buf[64], len = 0, lqi = 0;
+        int rssi = 0;
+        if (pager_radio_packet_rx(buf, sizeof(buf), &len, &rssi, &lqi, timeout_ms)) {
+            char hex[64 * 2 + 1];
+            for (unsigned i = 0; i < len; i++)
+                snprintf(hex + i * 2U, 3, "%02X", buf[i]);
+            pager_ble_printf("RX %s RSSI=%d LQI=%u CRC=%s\n", hex, rssi,
+                             (unsigned)(lqi & 0x7FU), (lqi & 0x80U) ? "OK" : "BAD");
+        } else {
+            pager_ble_send("ERR NO PACKET\n");
+        }
+#endif /* RF_PKT_ENABLE && BLE_ALLOW_RF_PKT */
+#if RF_BRUTE_ENABLE && BLE_ALLOW_RF_BRUTE && RF_PRINCETON_ENABLE
+    } else if (!strcmp(line, "RFBRUTE")) {
+        /* RFBRUTE START <protocol> <bits> [start] [end] [T us] [delay_ms] [MHz]
+         * RFBRUTE STOP | STATUS */
+        char *sub = args ? strchr(args, ' ') : NULL;
+        if (sub) *sub++ = '\0';
+        if (args && !strcasecmp(args, "STOP")) {
+            pager_brute_stop();
+            pager_ble_send("OK STOPPED\n");
+        } else if (args && !strcasecmp(args, "STATUS")) {
+            if (!pager_brute_active()) {
+                pager_ble_send("BRUTE IDLE\n");
+            } else {
+                uint32_t total;
+                uint32_t done = pager_brute_progress(&total);
+                pager_ble_printf("BRUTE RUNNING %s %lu/%lu LAST=%06lX\n",
+                                 pager_brute_protocol(), (unsigned long)done,
+                                 (unsigned long)total, (unsigned long)pager_brute_last_code());
+            }
+        } else if (args && !strcasecmp(args, "START") && sub) {
+            if (radio_tool_busy()) { pager_ble_send("ERR BUSY, STOP THE RUNNING RF TOOL FIRST\n"); return; }
+            char *toks[7] = {0};
+            char *tok = sub;
+            unsigned nt = 0;
+            while (tok && *tok && nt < 7U) {
+                toks[nt++] = tok;
+                char *next = strchr(tok, ' ');
+                if (next) *next++ = '\0';
+                tok = next;
+            }
+            uint32_t bits, start_c = 0, end_c, pulse_us = RF_PRINCETON_DEFAULT_PULSE_US;
+            uint32_t delay_ms = RF_BRUTE_DEFAULT_DELAY_MS, freq_hz = 0;
+            int pb = nt >= 2U ? pager_rfcode_protocol_bits(toks[0]) : -1;
+            bool ok = nt >= 2U && pb > 0 && parse_u32(toks[1], RF_BRUTE_MAX_BITS, &bits) && bits > 0U;
+            end_c = ok ? ((bits >= 32U) ? 0xFFFFFFFFU : ((1UL << bits) - 1UL)) : 0;
+            if (ok && nt >= 3U) ok = parse_u32(toks[2], end_c, &start_c);
+            if (ok && nt >= 4U) ok = parse_u32(toks[3], end_c, &end_c);
+            if (ok && nt >= 5U) ok = parse_u32(toks[4], 0xFFFFU, &pulse_us);
+            if (ok && nt >= 6U) ok = parse_u32(toks[5], 60000U, &delay_ms);
+            if (ok && nt >= 7U) ok = parse_frequency(toks[6], &freq_hz);
+            if (!ok) {
+                pager_ble_printf("ERR USAGE: RFBRUTE START <protocol> <bits> [start] [end] [T us] [delay_ms] [MHz]\n"
+                                 "PROTOCOLS: %s\n", pager_rfcode_protocol_names());
+                return;
+            }
+            if (!pager_brute_start(toks[0], (unsigned)bits, start_c, end_c, pulse_us,
+                                   RF_PRINCETON_DEFAULT_REPEATS, freq_hz, delay_ms,
+                                   rf_brute_send)) {
+                pager_ble_send("ERR COULD NOT START (already running or bad range?)\n");
+                return;
+            }
+            pager_ble_printf("OK BRUTE STARTED %s %lu codes\n", toks[0],
+                             (unsigned long)(end_c - start_c + 1U));
+        } else if (args && !strcasecmp(args, "DEBRUIJN") && sub) {
+            /* RFBRUTE DEBRUIJN <protocol> <bits> [T us] [MHz]
+             * One continuous transmission covering the whole <bits>
+             * keyspace -- see pager_rfcode.h. Not paced like START: it
+             * is a single bounded send, done by the time this returns. */
+            if (radio_tool_busy()) { pager_ble_send("ERR BUSY, STOP THE RUNNING RF TOOL FIRST\n"); return; }
+            char *toks[4] = {0};
+            char *tok = sub;
+            unsigned nt = 0;
+            while (tok && *tok && nt < 4U) {
+                toks[nt++] = tok;
+                char *next = strchr(tok, ' ');
+                if (next) *next++ = '\0';
+                tok = next;
+            }
+            uint32_t bits, pulse_us = RF_PRINCETON_DEFAULT_PULSE_US, freq_hz = 0;
+            int pb = nt >= 2U ? pager_rfcode_protocol_bits(toks[0]) : -1;
+            bool ok = nt >= 2U && pb > 0 &&
+                      parse_u32(toks[1], RF_BRUTE_DEBRUIJN_MAX_BITS, &bits) && bits > 0U;
+            if (ok && nt >= 3U) ok = parse_u32(toks[2], 0xFFFFU, &pulse_us);
+            if (ok && nt >= 4U) ok = parse_frequency(toks[3], &freq_hz);
+            if (!ok) {
+                pager_ble_printf("ERR USAGE: RFBRUTE DEBRUIJN <protocol> <bits 1-%u> [T us] [MHz]\n"
+                                 "PROTOCOLS: %s\n", (unsigned)RF_BRUTE_DEBRUIJN_MAX_BITS,
+                                 pager_rfcode_protocol_names());
+                return;
+            }
+            size_t seq_cap = ((size_t)1U << bits) + bits;
+            uint8_t *seq = malloc(seq_cap);
+            if (!seq) { pager_ble_send("ERR OUT OF MEMORY\n"); return; }
+            size_t seq_len = 0;
+            if (!pager_rfcode_debruijn_bits((unsigned)bits, seq, seq_cap, &seq_len)) {
+                free(seq);
+                pager_ble_send("ERR SEQUENCE GENERATION FAILED\n");
+                return;
+            }
+            size_t widths_cap = (seq_len + 1U) * 2U;
+            uint16_t *widths = malloc(widths_cap * sizeof(uint16_t));
+            if (!widths) {
+                free(seq);
+                pager_ble_send("ERR OUT OF MEMORY\n");
+                return;
+            }
+            size_t count = pager_rfcode_encode_stream(toks[0], seq, seq_len, pulse_us,
+                                                       widths, widths_cap);
+            free(seq);
+            if (!count) {
+                free(widths);
+                pager_ble_send("ERR ENCODE FAILED\n");
+                return;
+            }
+            pager_ble_printf("SENDING DEBRUIJN %s %u-bit (%u codes in %u bits, vs %lu bits framed)\n",
+                             toks[0], (unsigned)bits, (unsigned)(1UL << bits),
+                             (unsigned)seq_len,
+                             (unsigned long)(1UL << bits) * (2UL + bits));
+            rf_raw_begin();
+            esp_err_t derr = pager_ook_transmit(cc_dev, PIN_CC1101_GDO0, freq_hz, widths, count);
+            rf_raw_end();
+            free(widths);
+            pager_ble_send(derr == ESP_OK ? "OK SENT\n" : "ERR SEND FAILED\n");
+        } else {
+            pager_ble_send("ERR USAGE: RFBRUTE START <protocol> <bits> [start] [end] [T us] [delay_ms] [MHz]"
+                           " | DEBRUIJN <protocol> <bits> [T us] [MHz] | STOP | STATUS\n");
+        }
+#endif /* RF_BRUTE_ENABLE && BLE_ALLOW_RF_BRUTE && RF_PRINCETON_ENABLE */
+#if RF_TESTSIG_ENABLE && BLE_ALLOW_RF_TESTSIG
+    } else if (!strcmp(line, "RFTESTSIG")) {
+        /*
+         * RFTESTSIG <CW|CHIRP|NOISE> <seconds> CONFIRM [MHz]
+         *
+         * Reference waveforms for testing YOUR OWN SDR/receiver, not a
+         * jamming tool -- see the disclaimer in pager_config.h. Refuses
+         * to run at all without the literal CONFIRM token, always prints
+         * the disclaimer, always caps duration, always enforces a
+         * cooldown between bursts.
+         */
+        static TickType_t s_testsig_last;
+        char *toks[4] = {0};
+        char *tok = args;
+        unsigned nt = 0;
+        while (tok && *tok && nt < 4U) {
+            toks[nt++] = tok;
+            char *next = strchr(tok, ' ');
+            if (next) *next++ = '\0';
+            tok = next;
+        }
+        bool usage_ok = nt >= 3U && !strcasecmp(toks[2], "CONFIRM") &&
+                        (!strcasecmp(toks[0], "CW") || !strcasecmp(toks[0], "CHIRP") ||
+                         !strcasecmp(toks[0], "NOISE"));
+        uint32_t secs = 0, freq_hz = 0;
+        if (usage_ok) usage_ok = parse_u32(toks[1], RF_TESTSIG_MAX_S, &secs) && secs > 0U;
+        if (usage_ok && nt >= 4U) usage_ok = parse_frequency(toks[3], &freq_hz);
+        if (!usage_ok) {
+            pager_ble_printf(
+                "RFTESTSIG: reference waveforms for testing YOUR OWN SDR/receiver.\n"
+                "NOT a jamming tool -- never aim this at anyone else's equipment.\n"
+                "Broadcasting RF energy is governed by your local spectrum regulator\n"
+                "(e.g. FCC Part 15 in the US); that is YOUR responsibility to know\n"
+                "and follow, on YOUR hardware, not this firmware's to enforce.\n"
+                "USAGE: RFTESTSIG <CW|CHIRP|NOISE> <1-%u secs> CONFIRM [MHz]\n",
+                (unsigned)RF_TESTSIG_MAX_S);
+            return;
+        }
+        if (radio_tool_busy()) { pager_ble_send("ERR BUSY, STOP THE RUNNING RF TOOL FIRST\n"); return; }
+        TickType_t now = xTaskGetTickCount();
+        if (s_testsig_last && (now - s_testsig_last) < pdMS_TO_TICKS(RF_TESTSIG_COOLDOWN_MS)) {
+            pager_ble_printf("ERR COOLDOWN, WAIT %lu MORE MS\n",
+                             (unsigned long)(pdMS_TO_TICKS(RF_TESTSIG_COOLDOWN_MS) -
+                                             (now - s_testsig_last)) * portTICK_PERIOD_MS);
+            return;
+        }
+        s_testsig_last = now;
+        uint32_t base_freq = freq_hz ? freq_hz : radio_frequency_hz;
+        pager_ble_printf("SENDING %s FOR %lu s ON %lu Hz -- YOUR SDR, YOUR RESPONSIBILITY\n",
+                         toks[0], (unsigned long)secs, (unsigned long)base_freq);
+        rf_raw_begin();
+        TickType_t deadline = now + pdMS_TO_TICKS(secs * 1000U);
+        esp_err_t terr = ESP_OK;
+        if (!strcasecmp(toks[0], "CW")) {
+            uint16_t widths[2] = {60000U, 1U};
+            do {
+                terr = pager_ook_transmit(cc_dev, PIN_CC1101_GDO0, base_freq, widths, 2U);
+            } while (terr == ESP_OK && (int32_t)(xTaskGetTickCount() - deadline) < 0);
+        } else if (!strcasecmp(toks[0], "NOISE")) {
+            uint16_t widths[48];
+            do {
+                for (size_t i = 0; i < 48U; i++)
+                    widths[i] = (uint16_t)(50U + (esp_random() % 1950U));
+                terr = pager_ook_transmit(cc_dev, PIN_CC1101_GDO0, base_freq, widths, 48U);
+            } while (terr == ESP_OK && (int32_t)(xTaskGetTickCount() - deadline) < 0);
+        } else { /* CHIRP */
+            uint16_t burst[2] = {3000U, 300U};
+            int32_t step = 0, dir = 1;
+            int32_t steps = (int32_t)RF_TESTSIG_CHIRP_STEPS;
+            do {
+                uint32_t f = base_freq - RF_TESTSIG_CHIRP_SPAN_HZ / 2U +
+                             (uint32_t)((int64_t)RF_TESTSIG_CHIRP_SPAN_HZ * step / steps);
+                terr = pager_ook_transmit(cc_dev, PIN_CC1101_GDO0, f, burst, 2U);
+                step += dir;
+                if (step >= steps || step <= 0) dir = -dir;
+            } while (terr == ESP_OK && (int32_t)(xTaskGetTickCount() - deadline) < 0);
+            cc1101_set_frequency(radio_frequency_hz); /* retune back home */
+        }
+        rf_raw_end();
+        pager_ble_send(terr == ESP_OK ? "OK DONE\n" : "ERR SEND FAILED\n");
+#endif /* RF_TESTSIG_ENABLE && BLE_ALLOW_RF_TESTSIG */
+#if RFCAT_ENABLE && BLE_ALLOW_RFCAT
+    } else if (!strcmp(line, "RFCAT")) {
+        if (args && !strcasecmp(args, "ON")) {
+            if (radio_tool_busy()) {
+                pager_ble_send("ERR BUSY, STOP THE RUNNING RF TOOL FIRST\n");
+            } else if (pager_rfcat_start()) {
+                rfcat_wanted = true;
+                setting_save_u8(RFCAT_NVS_KEY, 1U);
+                pager_ble_send("OK RFCAT ON (console logging turned down)\n");
+            } else {
+                pager_ble_send("ERR COULD NOT START\n");
+            }
+        } else if (args && !strcasecmp(args, "OFF")) {
+            pager_rfcat_stop();
+            rfcat_wanted = false;
+            setting_save_u8(RFCAT_NVS_KEY, 0U);
+            pager_ble_send("OK RFCAT OFF\n");
+        } else {
+            pager_ble_printf("RFCAT %s\n", pager_rfcat_active() ? "ON" : "OFF");
+        }
+#endif /* RFCAT_ENABLE && BLE_ALLOW_RFCAT */
+#if BUZZER_ENABLE && BLE_ALLOW_BUZZER
+    } else if (!strcmp(line, "BUZZER")) {
+        /* BUZZER TEST | BEEP <freq_hz> <ms> | OFF */
+        if (args && !strcasecmp(args, "TEST")) {
+            pager_buzzer_chirp();
+            pager_ble_send("OK\n");
+        } else if (args && !strcasecmp(args, "OFF")) {
+            pager_buzzer_stop();
+            pager_ble_send("OK\n");
+        } else if (args && !strncasecmp(args, "BEEP", 4U)) {
+            char *rest = args + 4U;
+            while (*rest == ' ') rest++;
+            char *ms_str = strchr(rest, ' ');
+            if (ms_str) *ms_str++ = '\0';
+            uint32_t freq_hz = 0, ms = 0;
+            bool ok = *rest && parse_u32(rest, 20000U, &freq_hz) && freq_hz > 0U;
+            if (ok && ms_str && *ms_str)
+                ok = parse_u32(ms_str, BUZZER_MAX_MS, &ms);
+            if (!ok || !ms) ms = 150U;
+            if (!ok) {
+                pager_ble_send("ERR USAGE: BUZZER BEEP <freq_hz> [ms]\n");
+                return;
+            }
+            pager_buzzer_beep(freq_hz, ms);
+            pager_ble_send("OK\n");
+        } else {
+            pager_ble_send("ERR USAGE: BUZZER TEST | BEEP <freq_hz> [ms] | OFF\n");
+        }
+#endif /* BUZZER_ENABLE && BLE_ALLOW_BUZZER */
     } else if (!strcmp(line, "SLEEP")) {
         if (args && !strcasecmp(args, "ON")) {
             light_sleep_enabled = true;
@@ -4239,21 +4672,31 @@ void app_main(void)
     gpio_set_level(PIN_OLED_CS, 1);
 
     setup_spi();
+    pager_cc1101_bind(cc_dev);
     oled_init();
     ui_hardware_init();
+#if BUZZER_ENABLE
+    pager_buzzer_init();
+#endif
     configure_light_sleep_wakeup();
     battery_adc_init();
     ui_screen = UI_LIVE;
     ui_render();
 
     pocsag_bch_init();
-    cc1101_init();
+    radio_frequency_hz = cc1101_init(radio_frequency_hz);
     ui_render();
 
     start_sampler();
 
     if (ble_enabled && pager_ble_start() != ESP_OK)
         ble_enabled = false;
+
+#if RFCAT_ENABLE
+    pager_rfcat_set_busy_check(radio_tool_busy);
+    if (rfcat_wanted)
+        pager_rfcat_start();
+#endif
 
     TickType_t last_status = xTaskGetTickCount();
     TickType_t last_battery_read = last_status;
@@ -4293,6 +4736,20 @@ void app_main(void)
 #if SCRIPT_ENABLE
         if (sct.active)
             script_tick();
+#endif
+#if RF_BRUTE_ENABLE && RF_PRINCETON_ENABLE
+        if (pager_brute_active()) {
+            pager_brute_tick_t bt = pager_brute_tick();
+            if (bt == PAGER_BRUTE_DONE)
+                pager_ble_printf("BRUTE DONE, LAST=%06lX\n",
+                                 (unsigned long)pager_brute_last_code());
+        }
+#endif
+#if RFCAT_ENABLE
+        pager_rfcat_service();
+#endif
+#if BUZZER_ENABLE
+        pager_buzzer_tick();
 #endif
 #if RF_RAW_ENABLE
         if (rf_stream_active) {

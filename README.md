@@ -23,10 +23,81 @@ All button inputs are active-low and use the ESP32-H2 internal pull-ups. Connect
 | GPIO12 | OLED reset |
 | GPIO13 | Normal status LED |
 | GPIO14 | Menu Select button |
+| GPIO22 | Piezo buzzer (`PIN_BUZZER`), LEDC PWM tone output |
 
 The shared SPI bus runs CC1101 and the OLED on separate chip-select pins. Keep the listed SPI, RF, display, and LED pins unchanged unless you also update the firmware and wiring.
 
+GPIO22 was picked for the buzzer because it was confirmed free during the pin-optimality review below: not a strapping pin, not one of the SuperMini's in-package SPI flash pins, and not already claimed by anything above.
+
 **Button wiring change:** GPIO2 is now reserved for the optional battery ADC. The optional Select button is GPIO14; if it is still wired to GPIO2 from an earlier firmware version, move it to GPIO14 before enabling battery monitoring.
+
+### Hardware reference: is this pin map optimal?
+
+Checked against Espressif's ESP32-H2 datasheet and the public "ESP32-H2
+Super Mini" board pinout (this board is an ESP32-H2 SuperMini module; see
+`main/pager_config.h`'s header comment). Short answer: yes, with one
+pre-existing minor caution worth knowing about, and nothing that needs
+rewiring.
+
+- **SPI (GPIO0/1/4/5) is the chip's native FSPI IOMUX, not the GPIO
+  matrix.** GPIO0=FSPIQ (MISO), GPIO1=FSPICS0 (CS), GPIO4=FSPICLK (SCLK),
+  GPIO5=FSPID (MOSI) are the ESP32-H2's dedicated fast-SPI pins. Routing
+  CC1101+OLED SPI through them instead of arbitrary GPIO-matrix pins is
+  the better choice for signal integrity/timing margin at the SPI clock
+  this firmware uses, not just a free pick. GPIO2 and GPIO3 are the
+  matching FSPIWP/FSPIHD (write-protect/hold) IOMUX pins, unused by a
+  single-bit SPI peripheral like the CC1101 or this OLED, so reusing them
+  as plain GPIO (battery ADC, GDO0) doesn't conflict with anything.
+- **GPIO2-5 are also the chip's default external-JTAG pins (TMS/TDO/TCK/
+  TDI), gated by the GPIO25 strapping pin.** GPIO25 selects whether JTAG
+  is routed to those pins or to the built-in USB-to-JTAG bridge on
+  GPIO26/27 (the default, and what this project uses for `idf.py
+  monitor`/flashing). This firmware never touches GPIO25, so it stays at
+  its default and GPIO2-5 are ordinary GPIOs with no JTAG contention.
+- **GPIO1-5 are this chip's only ADC1 channels.** `PIN_BATTERY_ADC
+  (GPIO2)` is one of the five ADC-capable pins, correctly chosen for the
+  battery divider input.
+- **GPIO9 (`PIN_BUTTON_BOOT`) and GPIO8 (`PIN_NEOPIXEL`) are two of this
+  chip's three strapping pins** (the third, GPIO25, is covered above).
+  GPIO9 low at reset is literally how "hold BOOT" enters the ROM
+  bootloader — using it as the BOOT button is the standard, intended use
+  of that pin, not a hazard. **GPIO8 is more subtle: it's also this
+  board's own onboard WS2812 RGB LED**, so `PIN_NEOPIXEL` here is driving
+  the board's built-in LED, not a separate external one — consistent, not
+  a wiring mistake. GPIO8's strap value only matters when GPIO9 is
+  already low (i.e. only while deliberately forcing the ROM bootloader by
+  holding BOOT at reset/power-on); in that narrow window a NeoPixel
+  update in flight, or whatever level the LED leaves the line at, could
+  in principle bias which secondary download mode gets selected. In
+  practice this board's own USB-Serial/JTAG link resets and re-enters the
+  bootloader automatically for `idf.py flash` (DTR/RTS, no manual BOOT
+  press needed), so this only matters if you ever flash by physically
+  holding BOOT — and even then, worst case is picking the "wrong" of two
+  working download modes, not bricking anything. Not worth rewiring; just
+  worth knowing if a manual BOOT-held flash ever behaves oddly.
+- **GPIO13 (`PIN_STATUS_LED`) is this board's onboard blue LED** — another
+  deliberate reuse of what the board already has, not a second LED.
+- **The new rfcat bridge (`RFCAT` command) deliberately avoids GPIO15-20**
+  (reserved for this package's in-package SPI flash, not broken out to
+  any pin) by riding the existing native USB-Serial/JTAG link instead of
+  a second UART — see the rfcat section below for the trade-off that
+  choice makes (console logging pauses while the bridge is on).
+- **GPIO6/GPIO7 (`PIN_BUTTON_UP`/`PIN_BUTTON_DOWN`)**: some public
+  SuperMini pinout references list only GPIO0-5, 8-14, 22, 23-27 as
+  broken out and omit GPIO6/7 entirely without saying why (and
+  contradict their own summary counts elsewhere on the same page) — likely
+  an incomplete source rather than a real hardware gap, since this
+  firmware's Up/Down buttons on GPIO6/7 are already built and working
+  across this project's history. Worth a quick continuity check with a
+  multimeter only if Up/Down ever misbehave; nothing in this review found
+  an actual conflict for those two pins.
+
+Net assessment: the radio/display pins are not just free picks, they're
+the electrically better choice (native SPI IOMUX), the ADC pin is one of
+the few that can be, and the two strapping pins in use (GPIO9 for BOOT,
+GPIO8 for the NeoPixel) are both standard, intentional reuses of what the
+board already provides. Nothing here changed as a result of this review;
+it's a documentation pass, not a rewiring recommendation.
 
 ## Battery Measurement
 
@@ -64,14 +135,14 @@ The menu contains:
 - **Frequency:** opens the receive-only tuner.
 - **My RIC:** cycles the current own address through the RIC presets in `main/pager_presets.c`; the choice is stored in NVS and drives private filtering and own-page alerts.
 - **TX test presets:** opens the transmitter screen.
-- **RF tools:** opens the RF tools screen — logger start/stop, a one-shot scan+decode, replay the last scan, browse the saved log, and clear it. Every RF feature in the BLE command set (`RFLOG`/`RFCAP`/`RFPLAY`/`RFDECODE`/`RFLOGREAD`/`RFLOGCLEAR`) is reachable here with no phone and no typing, since hex entry doesn't work with one button.
+- **RF tools:** opens the RF tools screen — logger start/stop, a one-shot scan+decode, replay the last scan, browse the saved log, clear it, a gimmick rolling-code replay, toggling the rfcat bridge, and a buzzer test. Everything in that list is reachable here with no phone and no typing, since hex entry doesn't work with one button; `RFBRUTE` (start/DeBruijn/stop) and `RFTESTSIG` are not, since both need typed parameters (a protocol name and bit count, or a pattern and duration/CONFIRM) that don't fit a Up/Down/Select menu — those stay BLE/rfcat-only.
 - **Live display:** returns to the main screen.
 - **Message history:** shows the eight most recent saved messages.
 - **Return:** goes back to the previous screen.
 
 ### RF tools screen
 
-Same one-button pattern as the TX screen: BOOT (or UP/DOWN) tap cycles the five actions, BOOT hold (or Select) runs the highlighted one. The actions are: **Logger: Start/Stop** (toggles the background sniffer in place, label flips to show state), **Scan + Decode** (one `RF_RAW_CAPTURE_DEFAULT_MS` capture at the current frequency, reported inline as `<PROTOCOL> <hex>` or `N PULSES, NO MATCH`), **Replay Last Scan** (resends the most recent capture, from either Scan or the logger), **View Saved Log** (opens a log browser — tap cycles entries, hold/BOOT-hold returns to the menu — using the exact same page-scroll convention as Message History), and **Clear Saved Log**. The logger and the manual actions share the CC1101/GDO0 line and cannot run at once; running a manual action while the logger is on is refused with a status message asking to stop the logger first.
+Same one-button pattern as the TX screen: BOOT (or UP/DOWN) tap cycles the eight actions, BOOT hold (or Select) runs the highlighted one. The actions are: **Logger: Start/Stop** (toggles the background sniffer in place, label flips to show state), **Scan + Decode** (one `RF_RAW_CAPTURE_DEFAULT_MS` capture at the current frequency, reported inline as `<PROTOCOL> <hex>` or `N PULSES, NO MATCH`), **Replay Last Scan** (resends the most recent capture, from either Scan or the logger), **View Saved Log** (opens a log browser — tap cycles entries, hold/BOOT-hold returns to the menu — using the exact same page-scroll convention as Message History), **Clear Saved Log**, **Gimmick Roll Replay** (mechanically the same raw replay as Replay Last Scan, but labeled and reported honestly as the `RFROLLREPLAY` novelty, not implying it'll actually open anything rolling-coded), **RFCAT: Start/Stop** (toggles the rfcat bridge in place, same as `RFCAT ON`/`OFF` over BLE), and **Buzzer Test** (plays the same chirp as `BUZZER TEST`). The logger and the manual actions share the CC1101/GDO0 line and cannot run at once; running a manual action while the logger is on is refused with a status message asking to stop the logger first.
 
 The tuner steps in 25 kHz increments across 433.000 to 435.500 MHz. Up/Down choose either direction; Select applies the frequency, recalibrates the CC1101, and resumes reception. With BOOT only, short presses step upward and wrap at the end; a long press applies the candidate.
 
@@ -91,9 +162,14 @@ Edit `ric_presets[]` and `tx_message_presets[]` in `main/pager_presets.c`. The s
 - `pager_presets.c` / `pager_presets.h`: editable RIC and outbound message lists.
 - `pager_ble.c` / `pager_ble.h`: NimBLE GATT server, pairing, command queue.
 - `pager_ook.c` / `pager_ook.h`: raw OOK/ASK capture and replay for the `RFCAP`/`RFPLAY`/`RFSEND` BLE commands.
-- `pager_rfcode.c` / `pager_rfcode.h`: fixed-code (non-rolling) protocol decode/encode for `RFDECODE`/`RFCODESEND`/`RFLOG`.
+- `pager_rfcode.c` / `pager_rfcode.h`: fixed-code (non-rolling) protocol decode/encode for `RFDECODE`/`RFCODESEND`/`RFLOG`, the rolling-code detection heuristic (with a named KeeLoq-shaped guess), the protocol-bits lookup `pager_brute.c` uses, and the de Bruijn sequence generator + continuous-stream encoder `RFBRUTE DEBRUIJN` uses.
 - `pager_tx.c` / `pager_tx.h`: CC1101 asynchronous POCSAG test framing and RX restoration.
 - `pocsag_bch.c` / `pocsag_bch.h`: POCSAG BCH/parity correction.
+- `pager_cc1101.c` / `pager_cc1101.h`: the generic CC1101 register/strobe/frequency driver and named modem presets (moved out of `main.c` so it's one self-contained module); `main.c` binds it to the CC1101 SPI handle once at startup and calls it exactly as it did when these were its own static functions.
+- `pager_radio.c` / `pager_radio.h`: the CC1101 hardware packet engine (FIFO TX/RX, sync word, CRC) for `RFPKTCFG`/`RFPKTTX`/`RFPKTRX`, and the generic register peek/poke/strobe wrappers for `RFPEEK`/`RFPOKE`/`RFSTROBE` and the rfcat bridge.
+- `pager_brute.c` / `pager_brute.h`: fixed-code keyspace bruteforce (`RFBRUTE`) — paces sends, holds no radio state of its own.
+- `pager_rfcat.c` / `pager_rfcat.h`: the rfcat-compatible serial bridge (`RFCAT`), riding the USB-Serial/JTAG console link; `tools/rfcat_serial_shim.py` is its Python-side counterpart.
+- `pager_buzzer.c` / `pager_buzzer.h`: LEDC-driven piezo buzzer tones (`BUZZER`), used for the incoming-page alert chirp and manual test/feedback beeps.
 - `main.c`: application startup, receiver bitstream/state machine, NVS history, display, controls, and module coordination.
 
 ## Persistent Message History
@@ -123,12 +199,20 @@ BLE is **off at first boot** (`BLE_DEFAULT_ENABLE 0`). Turn it on from the menu 
 | `CLEAR` | Erase message history |
 | `RFCAP [ms] [MHz]` | Record a raw 433 MHz OOK/ASK pulse train (CC1101 switched to ASK for the call, restored after); reports the pulse list |
 | `RFPLAY [MHz]` | Replay the last `RFCAP` without re-uploading it |
+| `RFROLLREPLAY [MHz]` | Gimmick replay of the last capture — NOT RollJam, see below |
 | `RFSEND <MHz> <w,w,...>` | Replay a pulse list sent from the phone (pulse widths in microseconds, alternating on/off, starting "on") |
 | `RFDECODE` | Re-run the fixed-code decoder on the last `RFCAP` |
 | `RFCODESEND <protocol> <hex> [T us] [repeats] [MHz]` | Transmit a 24-bit code directly in the named protocol, no raw pulse list needed |
 | `RFLOG ON\|OFF\|STATUS` | Background sniffer: repeats short listen windows and logs whatever it decodes to flash instead of receiving pages |
 | `RFLOGREAD [n]` | Read back the last `n` (default all) entries the logger saved |
 | `RFLOGCLEAR` | Erase the saved RF log |
+| `RFPEEK <reg>` / `RFPOKE <reg> <val>` / `RFSTROBE <cmd>` | Direct CC1101 register/strobe access (`main/pager_cc1101.c`/`pager_radio.c`) |
+| `RFPKTCFG <mod> <drate> <chanbw> <sync hex> <maxlen> [MHz]` | Configure the CC1101's own hardware packet engine (FIFO, sync word, CRC) |
+| `RFPKTTX <hex>` / `RFPKTRX [timeout_ms]` | Send/receive one packet through that engine |
+| `RFBRUTE START <proto> <bits> [start] [end] [T us] [delay_ms] [MHz] \| DEBRUIJN <proto> <bits> [T us] [MHz] \| STOP \| STATUS` | Fixed-code keyspace bruteforce (`main/pager_brute.c`); `DEBRUIJN` is the one-shot, far-fewer-transmissions mode |
+| `RFCAT ON\|OFF\|STATUS` | rfcat-compatible bridge over the USB console link (`main/pager_rfcat.c`) |
+| `BUZZER TEST \| BEEP <freq_hz> [ms] \| OFF` | Piezo buzzer on GPIO22 (`main/pager_buzzer.c`) |
+| `RFTESTSIG <CW\|CHIRP\|NOISE> <secs> CONFIRM [MHz]` | SDR test waveforms — not for jamming, off by default (`RF_TESTSIG_ENABLE=0`), see below |
 
 ### RF Raw Capture/Replay
 
@@ -139,6 +223,166 @@ A family of fixed-code (non-rolling) protocols is decoded/encoded on-device, in 
 ### RF Remote Logger
 
 `RFLOG ON` turns the CC1101 into a standing 433 MHz sniffer instead of a POCSAG receiver: it repeats short listen windows (`RF_LOG_WINDOW_MS`, default 400 ms), decodes each with the same protocol table as `RFCAP`, and keeps a flash-backed (NVS) table of the last `RF_LOG_COUNT` (default 16) *distinct* protocol+code pairs seen — survives reboot and power loss, and can be read back with `RFLOGREAD` whether or not a phone was connected when it was recorded. Seeing the same protocol+code again later does not add a duplicate row: it bumps that row's `COUNT` instead, so a remote that keeps getting pressed accumulates a count over time while a one-off decode (RF noise that happened to match a protocol's ratios once) stays at `COUNT=1` — `RFLOGREAD`'s count column is exactly the signal meant to separate the two; a real entry worth caring about is one with `COUNT` > 1 across more than one listen session, a low/"garbage" one is `COUNT=1`. A repeat within `RF_LOG_DEBOUNCE_MS` of the immediately preceding sighting (a button held down, or auto-repeat) only counts once, to limit flash writes. `RFLOG OFF` restores POCSAG reception. While it's on: paging reception is suspended, `RFCAP`/`RFPLAY`/`RFSEND`/`RFDECODE`/`RFCODESEND` are refused (same CC1101, one owner at a time), light sleep is blocked, and the UI/BLE command loop is sluggish, since each listen window blocks the main task for its full duration — this is a deliberate trade-off for a "basics" implementation, not a background service.
+
+### Everything else the CC1101 can do (except rolling codes)
+
+Beyond the raw-OOK and fixed-code tools above, four more pieces round out
+"everything the CC1101 chip itself can do" short of defeating a rolling
+code:
+
+- **Rolling-code detection (not replay).** When `RFCAP`/`RFDECODE` find no
+  fixed-code match, `pager_rfcode_rolling_hint()` (`main/pager_rfcode.c`)
+  checks whether the capture still *looks* like a real digital transmission
+  (most pulses cluster as small integer multiples of one base unit) but is
+  far longer than any 12/24-bit fixed code here — the shape of a KeeLoq-
+  style or automotive rolling-code frame (40-130 bits). If so, `RFCAP`
+  reports `ROLLING CODE SUSPECTED (...)` instead of a bare `NO MATCH`, so it
+  reads as "this won't open anything by replaying it", not "try again". If
+  the frame length lands in KeeLoq's well-documented ~64-70-bit band
+  specifically — by far the most common rolling-code chip behind garage/
+  gate/car remotes — the reason string names it "KeeLoq-shaped"; outside
+  that band it stays a generic "unidentified rolling-code shape" rather
+  than guessing a brand on weaker grounds. Still a guess from frame length
+  alone, never a decode of the (encrypted) payload. This is a heuristic,
+  not a classifier with a published false-positive rate — and, same as
+  everywhere else in this project, there is no attempt to predict, crack,
+  or replay the code itself in any way that would actually open anything;
+  that needs two radios (RollJam-style capture-and-relay) this hardware
+  doesn't have.
+- **Rolling-code "gimmick" replay (`RFROLLREPLAY`), explicitly not
+  RollJam.** Capture a remote press out of range of the target (`RFCAP`,
+  far from the door/gate/car), walk back within range later, and
+  `RFROLLREPLAY` transmits that exact same captured frame. It is offered
+  because "press far away, trigger later" is a fun, harmless trick to try
+  — but it is mechanically just a replay of a *stale* captured frame, with
+  no jamming step to stop that frame's counter from already having been
+  consumed (or superseded) by the real receiver, which is what RollJam
+  actually needs a second radio for. Every real rolling-code receiver this
+  was tried against should reject it; the command prints that expectation
+  in the disclaimer every time it runs rather than implying otherwise.
+- **Fixed-code keyspace bruteforce (`RFBRUTE START`).** Walks every code in
+  a bit range for one named `pager_rfcode.c` protocol — e.g. all 4096
+  values of a 12-bit CAME/NICE barrier remote, or a narrowed range once
+  some bits are known (DIP switches, partial capture) — pacing sends with
+  `delay_ms` between codes. `main/pager_brute.c` holds no radio state
+  itself; it only paces and reports progress, calling back into the same
+  encode+transmit path `RFCODESEND` uses. Refuses to start for a protocol
+  it can't encode, so there is nothing to "bruteforce" against a rolling
+  code.
+- **De Bruijn-sequence bruteforce (`RFBRUTE DEBRUIJN`).** The same trick
+  Flipper Zero's fixed-code bruteforce uses: many cheap receiver chips just
+  continuously shift incoming bits through a comparator and fire as soon
+  as any N consecutive bits match the stored code, rather than demanding a
+  fresh sync pulse before every comparison. For a receiver shaped like
+  that, one continuous transmission whose every N-bit window is a distinct
+  value (a de Bruijn sequence, `pager_rfcode_debruijn_bits()`) covers the
+  whole N-bit keyspace in roughly `1/N` the transmission time of framing
+  each code separately. The sequence construction itself is ordinary,
+  well-understood combinatorics (the classic FKM algorithm; nothing
+  RF-specific or uncertain about it) — what *is* an assumption is that the
+  target decodes that way, so it won't help against a receiver that
+  insists on a fresh sync/repeat count per comparison, and it is, same as
+  `RFBRUTE START`, only ever for a fixed code. Capped at
+  `RF_BRUTE_DEBRUIJN_MAX_BITS` (default 14) to keep the transient bit/pulse
+  buffers it mallocs bounded on an ESP32-H2's heap.
+- **Generic CC1101 packet-mode engine (`RFPKTCFG`/`RFPKTTX`/`RFPKTRX`).**
+  Everything above either bit-bangs raw pulse timing (`pager_ook.c`) or
+  frames POCSAG by hand (`pager_tx.c`); this instead drives the chip's own
+  packet engine (`main/pager_radio.c`): hardware sync-word search, FIFO-
+  based TX/RX, optional CRC-16. Pick a modulation (2-FSK/GFSK/ASK-OOK/
+  4-FSK/MSK), data rate, channel bandwidth and sync word, then send or
+  receive ordinary byte packets — the way a generic CC1101-based sensor,
+  remote, or SDR-dongle protocol actually uses the radio, rather than
+  timing individual pulses. `RFPKTRX` reports the payload plus RSSI and
+  LQI/CRC-OK from the CC1101's own APPEND_STATUS bytes.
+- **Direct register/strobe access (`RFPEEK`/`RFPOKE`/`RFSTROBE`).** Thin,
+  deliberately unrestricted wrappers (`main/pager_cc1101.c`) around single-
+  register read/write and command strobes — the same primitives every
+  higher-level tool in this firmware (and rfcat) is built from. A command
+  here can misconfigure the radio exactly like poking CC1101 registers
+  from a Python rfcat script can; nothing is sanity-checked beyond the
+  SPI address range.
+
+All of the above share the same "one owner at a time" rule as the
+logger/hunt/FA sweep/raw-capture tools: `radio_tool_busy()` in `main.c`
+refuses to start one while another is already running, and refuses the
+others while `RFBRUTE`/`RFCAT` is active.
+
+### Buzzer
+
+`BUZZER TEST` plays a short two-tone chirp, `BUZZER BEEP <freq_hz> [ms]`
+plays one tone, `BUZZER OFF` silences it immediately. `main/pager_buzzer.c`
+drives a piezo buzzer on `PIN_BUZZER` (GPIO22) as a plain square wave on
+one LEDC channel — not audio, just a tone generator. The incoming-page
+alert chirps it automatically alongside the existing LED/NeoPixel flash.
+Every beep is capped at `BUZZER_MAX_MS` (default 5 s) regardless of what's
+asked for. Compiles out entirely when `BUZZER_ENABLE` is 0.
+
+### RF test-signal generator (for testing *your own* SDR — not a jamming tool)
+
+`RFTESTSIG <CW|CHIRP|NOISE> <1-5 secs> CONFIRM [MHz]` transmits a short,
+bounded reference waveform — a steady tone, a swept tone, or a
+pseudo-random burst pattern — built from the exact same finite pulse-train
+primitive (`pager_ook_transmit()`) every other TX command here already
+uses; there is no "hold the trigger down" or "leave it on" mode anywhere
+in this firmware. It exists for checking *your own* SDR/receiver's
+AGC/waterfall/demodulator against signal shapes commonly associated with
+RF jamming, not for jamming anything. It:
+
+- is **compiled out by default** (`RF_TESTSIG_ENABLE=0`) — building it in
+  at all is an explicit, build-time opt-in;
+- refuses to run without the literal `CONFIRM` token, and prints a
+  disclaimer every time it does run;
+- hard-caps duration at `RF_TESTSIG_MAX_S` (default 5 s) no matter what is
+  requested, and enforces a cooldown (`RF_TESTSIG_COOLDOWN_MS`, default
+  10 s) between bursts.
+
+Transmitting RF energy — at any power, on any pattern — is governed by
+your local spectrum/telecom regulator (e.g. FCC Part 15 in the US)
+wherever this hardware is operated. That is the operator's responsibility
+to know and follow, on hardware the operator owns and is legally allowed
+to transmit on; it is not something this firmware enforces or can enforce,
+and it must never be pointed at interfering with anyone else's equipment
+or communications. Turning `RF_TESTSIG_ENABLE` on is an acknowledgment of
+that, not a safety feature in itself.
+
+### rfcat-compatible bridge
+
+[rfcat](https://github.com/atlas0fd00m/rfcat) drives a CC1101/CC1110/
+CC1111 USB dongle over USB bulk transfers and its own "app/cmd" mailbox
+protocol, talking to firmware that runs on the dongle's own MCU. This board
+has no such dongle MCU — the CC1101 here is just a SPI radio driven by the
+same ESP32-H2 that does everything else — so byte-for-byte compatibility
+with rfcat's USB wire protocol isn't practical. `main/pager_rfcat.c`
+instead exposes the small set of *primitives* rfcat scripts actually call
+— `peek`/`poke`/`strobe`, `setFreq`, `setMdmModulation`/`DRate`/`ChanBW`/
+`SyncWord`/`Deviatn`, `setPower`, `RFxmit`/`RFrecv`, `getRSSI` — over a
+simple length-prefixed binary frame (`0xAA 0x55 <cmd> <len> <payload>
+<checksum>`), reachable over **the board's existing USB cable**: the same
+native USB-Serial/JTAG link `idf.py monitor` already uses, not a second
+UART and no extra wiring.
+
+The trade-off of sharing that link: turning the bridge on (`RFCAT ON`,
+menu or BLE) turns the console's log level down (`RFCAT_LOG_LEVEL`) so
+plain-text log lines can't land inside a binary frame — `idf.py monitor`
+goes quiet for as long as the bridge runs — and light sleep is blocked
+while it's on, same as an active BLE connection. The frame format's
+`0xAA 0x55` preamble and checksum are deliberately resynchronizing, so any
+stray byte that still gets through (or a dropped byte) is discarded as a
+bad frame rather than misread.
+
+`tools/rfcat_serial_shim.py` is a drop-in Python class, `PagerRfCat`, with
+those exact rfcat method names and signatures, built on `pyserial` talking
+to the same port `idf.py monitor` uses. An existing rfcat script that only
+calls those primitives needs just its construction line changed:
+
+```python
+d = rfcat.RfCat()                     # before
+d = PagerRfCat("/dev/ttyACM0")        # after
+```
+
+No rolling-code support here either: `RFxmit`/`RFrecv` move exactly the
+bytes handed to them.
 
 Each decoded page is pushed to the phone as `RX <ric> F<function> <text>`. Commands are case-insensitive and need no line ending. `BLE_ALLOW_TX` and `BLE_ALLOW_CONFIG` can disable SEND or the config commands at build time.
 
@@ -156,6 +400,11 @@ All build-time settings are in `main/pager_config.h`, grouped into Radio, Transm
 - RF raw: `RF_RAW_ENABLE`, `RF_RAW_MAX_SAMPLES`, `RF_RAW_CAPTURE_DEFAULT_MS`, `RF_RAW_CAPTURE_MAX_MS`, `RF_RAW_SEND_MAX_PULSES`.
 - Fixed-code protocols: `RF_PRINCETON_ENABLE`, `RF_PRINCETON_TOLERANCE_PCT`, `RF_PRINCETON_DEFAULT_PULSE_US`, `RF_PRINCETON_DEFAULT_REPEATS`, `RF_PRINCETON_MAX_REPEATS`.
 - RF logger: `RF_LOG_ENABLE`, `RF_LOG_COUNT`, `RF_LOG_WINDOW_MS`, `RF_LOG_DEBOUNCE_MS`, `BLE_ALLOW_RF_LOG`.
+- Generic packet mode / register access: `RF_PKT_ENABLE`, `BLE_ALLOW_RF_PKT`.
+- Fixed-code bruteforce: `RF_BRUTE_ENABLE`, `RF_BRUTE_MAX_BITS`, `RF_BRUTE_DEFAULT_DELAY_MS`, `RF_BRUTE_DEBRUIJN_MAX_BITS`, `BLE_ALLOW_RF_BRUTE`.
+- rfcat bridge: `RFCAT_ENABLE`, `RFCAT_DEFAULT_ENABLE`, `RFCAT_LOG_LEVEL`, `BLE_ALLOW_RFCAT`.
+- Buzzer: `BUZZER_ENABLE`, `BUZZER_FREQ_HZ`, `BUZZER_MAX_MS`, `BUZZER_ALERT_FREQ_HZ`/`BUZZER_ALERT_MS`, `BUZZER_CHIRP_FREQ1_HZ`/`FREQ2_HZ`/`STEP_MS`, `BUZZER_BUTTON_FEEDBACK_ENABLE` (off by default), `BLE_ALLOW_BUZZER`.
+- RF test-signal generator (off by default): `RF_TESTSIG_ENABLE`, `RF_TESTSIG_MAX_S`, `RF_TESTSIG_COOLDOWN_MS`, `RF_TESTSIG_CHIRP_SPAN_HZ`/`CHIRP_STEPS`, `BLE_ALLOW_RF_TESTSIG`.
 
 Settings stored in NVS and applied at boot (the macro is only the first-boot default): own RIC, frequency, filter mode, light sleep, BLE on/off.
 
@@ -178,3 +427,7 @@ The component dependencies include the ESP-IDF GPIO, SPI, GPTimer, ADC, NVS, ROM
 ## Limitations
 
 This is a proof of concept, not a certified pager or radio product. Reception quality depends on CC1101 configuration, antenna, RF environment, and signal timing. The TX path has not been validated over the air against every CC1101 module/crystal/antenna combination. Own RIC, frequency, filter mode, sleep, BLE state and message history persist in NVS. BLE has been compile-tested only; pairing and notification behaviour still need checking on a phone.
+
+This firmware has been built once against a real ESP-IDF 6.0 toolchain, which caught two real bugs (an unused leftover function, one `-Werror=maybe-uninitialized`) that have since been fixed. Everything added after that point — the expanded fixed-code protocol table, the named/KeeLoq-shaped rolling detection, `RFROLLREPLAY`, `RFBRUTE DEBRUIJN`, the buzzer, and `RFTESTSIG` — has **not** been test-built yet; it was written and reviewed carefully against this codebase's existing conventions (including manual brace/paren/`#if` balance checks, since this development environment has no ESP-IDF toolchain of its own), but `idf.py build` on real ESP-IDF 6.0 is the next real compile check and should be run before flashing.
+
+Rolling-code detection (`ROLLING CODE SUSPECTED`, optionally "KeeLoq-shaped") is a heuristic based on frame shape, not a validated classifier; it can both miss real rolling-code transmitters and occasionally flag an unusually long fixed-code-like capture, and the KeeLoq-shaped guess is just "this frame is the length KeeLoq's usually cited at", not a decode of its (encrypted) payload. Nothing in this project predicts, cracks, or replays a rolling code in any way that would actually open something — `RFROLLREPLAY` only replays the exact stale frame captured earlier, which real rolling-code receivers should reject, and it says so. `RFBRUTE` (both `START` and `DEBRUIJN`) only works against protocols `pager_rfcode.c` can already encode, which excludes every rolling-code protocol by construction; `DEBRUIJN`'s transmission-count savings additionally assume the target receiver matches a continuously-shifting bit window rather than demanding a fresh sync pulse per code, which not every fixed-code receiver does. The rfcat bridge (`RFCAT`) is a compatible *subset* of rfcat's primitives behind a custom frame format, not rfcat's actual USB wire protocol — see the README section above and `main/pager_rfcat.h`/`tools/rfcat_serial_shim.py` for exactly what is and isn't covered. The generic CC1101 packet engine (`RFPKTCFG`/`RFPKTTX`/`RFPKTRX`) detects "packet complete" on RX by polling the FIFO byte count rather than a hardware interrupt, which is simpler but slower to recognize a finished packet than an interrupt-driven approach. `RFTESTSIG` is compiled out by default and exists only for testing your own SDR/receiver, never for jamming anything — see its own section above for the full disclaimer; its "CW"/"CHIRP" waveforms are approximations built from the same bounded pulse-train primitive as every other TX command here (brief save/restore-RX gaps between bursts, a stepped rather than continuous-phase frequency sweep for CHIRP), not a precision signal generator.

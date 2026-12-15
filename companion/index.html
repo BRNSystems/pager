@@ -153,6 +153,86 @@ details{margin:4px 0}summary{cursor:pointer;color:#58a6ff}
 </details>
 
 <hr class="sep">
+<details><summary>Rolling-code Gimmick Replay</summary>
+<div class="row">
+  <button data-c="RFROLLREPLAY">Gimmick replay (NOT RollJam)</button>
+</div>
+<div style="font-size:11px;color:#8b949e;margin:2px 0 6px">
+  Capture a remote far from the target with RF Raw Capture above, walk
+  back in range, then tap this. One radio, no jamming step — a real
+  rolling-code receiver will almost certainly reject the stale code.
+  Novelty only, not a working attack.
+</div>
+</details>
+
+<hr class="sep">
+<details><summary>Fixed-code Bruteforce</summary>
+<div class="row">
+  <input id="brute-proto" placeholder="Protocol (e.g. CAME)" style="flex:1">
+  <input id="brute-bits" placeholder="Bits (e.g. 12)" inputmode="numeric" style="flex:1">
+</div>
+<div class="row">
+  <button id="brute-start" class="blue">Start (full range)</button>
+  <button data-c="RFBRUTE STOP" class="red">Stop</button>
+  <button data-c="RFBRUTE STATUS" class="gray">Status</button>
+</div>
+<div class="row">
+  <button id="brute-debruijn" class="blue">De Bruijn (fast, same keyspace)</button>
+</div>
+<div style="font-size:11px;color:#8b949e;margin:2px 0 6px">
+  De Bruijn streams one continuous transmission that still covers every
+  code in the bit range — far fewer bits sent than framing each code
+  separately — but only works on receivers that compare a continuously
+  shifting bit window instead of requiring a fresh sync pulse per code.
+</div>
+</details>
+
+<hr class="sep">
+<details><summary>rfcat-compatible Bridge</summary>
+<div class="row">
+  <button data-c="RFCAT ON" class="blue">RFCAT: ON</button>
+  <button data-c="RFCAT OFF" class="gray">RFCAT: OFF</button>
+  <button data-c="RFCAT STATUS" class="gray">Status</button>
+</div>
+<div style="font-size:11px;color:#8b949e;margin:2px 0 6px">
+  Toggles the bridge over BLE, but the actual rfcat traffic itself runs
+  over the device's USB console link, not BLE — see
+  tools/rfcat_serial_shim.py.
+</div>
+</details>
+
+<hr class="sep">
+<details><summary>Buzzer</summary>
+<div class="row">
+  <button data-c="BUZZER TEST" class="blue">Test chirp</button>
+  <input id="buzzer-freq" placeholder="Freq Hz (2700)" inputmode="numeric" style="flex:1">
+  <input id="buzzer-ms" placeholder="ms (150)" inputmode="numeric" style="flex:1">
+  <button id="buzzer-beep">Beep</button>
+  <button data-c="BUZZER OFF" class="gray">Off</button>
+</div>
+</details>
+
+<hr class="sep">
+<details><summary>RF Test-Signal Generator (SDR testing — NOT jamming)</summary>
+<div style="font-size:11px;color:#f85149;margin:2px 0 6px">
+  For testing YOUR OWN SDR/receiver only. Never aim this at anyone else's
+  equipment. Broadcasting RF energy is governed by your local spectrum
+  regulator (e.g. FCC Part 15 in the US) — that's your responsibility, on
+  your own hardware. Disabled in firmware unless built with
+  RF_TESTSIG_ENABLE=1.
+</div>
+<div class="row">
+  <select id="testsig-pattern" style="flex:1;background:#161b22;color:#e6edf3;border:1px solid #30363d;border-radius:4px;padding:6px">
+    <option value="CW">CW (steady tone)</option>
+    <option value="CHIRP">CHIRP (swept tone)</option>
+    <option value="NOISE">NOISE (random burst)</option>
+  </select>
+  <input id="testsig-secs" placeholder="Secs (max 5)" inputmode="numeric" style="flex:1">
+  <button id="testsig-go" class="red">Run (confirms)</button>
+</div>
+</details>
+
+<hr class="sep">
 <details><summary>Device File System (.sub files)</summary>
 <div class="row">
   <button id="rfls-btn">List files</button>
@@ -431,6 +511,27 @@ $('resend5').addEventListener('click',()=>{
 });
 $('rflogplay-btn').addEventListener('click',()=>send('RFLOGPLAY 0'));
 $('rflogplay5-btn').addEventListener('click',()=>send('RFLOGPLAY 0 5'));
+
+$('brute-start').addEventListener('click',()=>{
+  const p=$('brute-proto').value.trim(), b=$('brute-bits').value.trim();
+  if(p&&b) send(`RFBRUTE START ${p} ${b}`);
+});
+$('brute-debruijn').addEventListener('click',()=>{
+  const p=$('brute-proto').value.trim(), b=$('brute-bits').value.trim();
+  if(p&&b) send(`RFBRUTE DEBRUIJN ${p} ${b}`);
+});
+$('buzzer-beep').addEventListener('click',()=>{
+  const f=$('buzzer-freq').value.trim()||'2700', ms=$('buzzer-ms').value.trim();
+  send(ms?`BUZZER BEEP ${f} ${ms}`:`BUZZER BEEP ${f}`);
+});
+$('testsig-go').addEventListener('click',()=>{
+  const pat=$('testsig-pattern').value, secs=$('testsig-secs').value.trim()||'2';
+  if(!confirm(`Transmit a ${pat} test waveform for ${secs}s? This is for testing `+
+              `your own SDR/receiver only, never anyone else's equipment, and `+
+              `broadcasting RF energy is subject to your local regulations. `+
+              `Continue?`)) return;
+  send(`RFTESTSIG ${pat} ${secs} CONFIRM`);
+});
 
 // Filesystem
 let gettingFile = null, getLines = [];
