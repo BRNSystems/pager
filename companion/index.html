@@ -9,6 +9,10 @@ h3{margin:0 0 8px}small{color:#8b949e}
 button,input,select{font:inherit;padding:8px 10px;margin:2px 0;border-radius:6px;border:1px solid #30363d;background:#161b22;color:#e6edf3}
 button{background:#238636;border:0;color:#fff;cursor:pointer}button:disabled{background:#21262d;color:#8b949e;cursor:default}
 button.red{background:#b62324} button.blue{background:#1f6feb} button.gray{background:#21262d}
+#editor-overlay{display:none;position:fixed;inset:0;background:rgba(0,0,0,.6);z-index:50;align-items:center;justify-content:center}
+#editor-overlay.open{display:flex}
+#editor-box{background:#0d1117;border:1px solid #30363d;border-radius:8px;padding:12px;width:min(640px,92vw);max-height:88vh;display:flex;flex-direction:column;gap:8px}
+#editor-text{width:100%;flex:1;min-height:300px;font-family:monospace;font-size:12px;background:#010409;color:#e6edf3;resize:vertical}
 input{width:100%}.row{display:flex;gap:6px;flex-wrap:wrap}.row>*{flex:1;min-width:0}
 #log{height:40vh;overflow:auto;background:#010409;padding:8px;font:12px monospace;white-space:pre-wrap;border-radius:6px;border:1px solid #30363d}
 .rx{color:#3fb950}.err{color:#f85149}.tx{color:#58a6ff}.info{color:#d29922}
@@ -41,6 +45,12 @@ details{margin:4px 0}summary{cursor:pointer;color:#58a6ff}
   <button id="sgz-save">Save .ook</button>
   <input id="sgz-freq" placeholder="MHz (blank=current)" inputmode="decimal" style="flex:2">
 </div>
+<div class="row" style="margin-top:4px">
+  <input id="rec-name" placeholder="Long rec. name (optional)" style="flex:2">
+  <button id="rec-start" class="blue">Rec start</button>
+  <button id="rec-stop" class="gray">Rec stop</button>
+  <button id="rec-status" class="gray">Rec status</button>
+</div>
 </details>
 
 <hr class="sep">
@@ -67,9 +77,12 @@ details{margin:4px 0}summary{cursor:pointer;color:#58a6ff}
   <button id="scr-run" class="blue">Run</button>
   <button data-c="SCRIPT STOP" class="gray">Stop</button>
 </div>
+<div class="row">
+  <button id="scr-new" class="gray">+ New script</button>
+</div>
 <div id="scr-files" style="font-size:11px;color:#8b949e;margin:4px 0"></div>
 <div id="scr-out" style="font-size:11px;color:#d29922;margin:4px 0;max-height:80px;overflow:auto"></div>
-<details style="margin-top:4px"><summary style="color:#8b949e;font-size:11px">Upload a .scr file</summary>
+<details style="margin-top:4px"><summary style="color:#8b949e;font-size:11px">Upload a .scr file (writes it to the device over BLE)</summary>
 <div class="row">
   <input id="scr-upload-name" placeholder="name (e.g. myhunt)" style="flex:2">
   <label style="flex:1"><button class="gray" onclick="document.getElementById('scr-upload').click()" style="width:100%">Choose file</button>
@@ -77,6 +90,17 @@ details{margin:4px 0}summary{cursor:pointer;color:#58a6ff}
 </div>
 </details>
 </details>
+
+<div id="editor-overlay">
+  <div id="editor-box">
+    <strong id="editor-title" style="font-size:13px"></strong>
+    <textarea id="editor-text" spellcheck="false"></textarea>
+    <div class="row">
+      <button id="editor-save" class="blue">Save (RFPUT)</button>
+      <button id="editor-cancel" class="gray">Cancel</button>
+    </div>
+  </div>
+</div>
 
 <hr class="sep">
 <div id="log"></div>
@@ -238,6 +262,9 @@ details{margin:4px 0}summary{cursor:pointer;color:#58a6ff}
   <button id="rfls-btn">List files</button>
   <input id="savename" placeholder="Filename (no .sub)" style="flex:2">
   <button id="rfsave-btn">Save capture</button>
+</div>
+<div class="row">
+  <button id="fs-new" class="gray">+ New text file</button>
 </div>
 <div id="fs-list" style="font-size:12px;color:#8b949e;margin:4px 0;min-height:20px"></div>
 </details>
@@ -424,14 +451,16 @@ function handleLine(l) {
   // Filesystem list lines: file names ending in .sub
   if (l.endsWith('.sub') || l.endsWith('.ook') || l.startsWith('OK ') && l.includes('FILES')) {
     $('fs-list').textContent += l + '\n';
-    if (l.endsWith('.sub')) {
-      const fname = l.trim();
+    if (l.endsWith('.sub') || l.endsWith('.ook')) {
+      const fname = l.trim().split(' ')[0];
       if (!$('fs-btn-'+fname)) {
         const row = document.createElement('div');
         row.style.cssText = 'display:flex;gap:4px;margin:2px 0';
         row.innerHTML = `<span style="flex:2;font-size:12px;color:#e6edf3">${fname}</span>
           <button id="fs-btn-${fname}" onclick="send('RFLOAD ${fname}')" style="flex:1;font-size:11px;padding:4px">Load</button>
           <button onclick="send('RFGET ${fname}')" style="flex:1;font-size:11px;padding:4px;background:#1f6feb">Get</button>
+          ${fname.endsWith('.ook') ? '' :
+          `<button onclick="openEditor('${fname}')" style="flex:1;font-size:11px;padding:4px;background:#21262d">Edit</button>`}
           <button onclick="send('RFRM ${fname}')" style="flex:1;font-size:11px;padding:4px;background:#b62324">Del</button>`;
         $('fs-list').appendChild(row);
       }
@@ -534,24 +563,60 @@ $('testsig-go').addEventListener('click',()=>{
 });
 
 // Filesystem
-let gettingFile = null, getLines = [];
+let gettingFile = null, getLines = [], editingFile = null;
 $('rfls-btn').addEventListener('click',()=>{ $('fs-list').textContent=''; send('RFLS'); });
 $('rfsave-btn').addEventListener('click',()=>{
   const n=$('savename').value.trim();
   send(n?`RFSAVE ${n}`:'RFSAVE');
 });
+$('fs-new').addEventListener('click', () => newFile('New file name (e.g. notes.txt)', '.txt'));
+$('scr-new').addEventListener('click', () => newFile('New script name (e.g. myhunt)', '.scr'));
 
-// RFGET — reassemble file from SUBFILE START…END
+// RFGET — reassemble file from SUBFILE START…END. Either downloads it to
+// the browser (plain Get) or opens it in the on-page editor (Edit),
+// depending on whether openEditor() set editingFile first.
 function handleFsLine(l) {
   if (gettingFile && l === 'SUBFILE END') {
-    const blob=new Blob([getLines.join('\n')+'\n'],{type:'text/plain'});
-    const a=document.createElement('a'); a.href=URL.createObjectURL(blob);
-    a.download=gettingFile; a.click(); URL.revokeObjectURL(a.href);
+    if (editingFile) {
+      showEditor(editingFile, getLines.join('\n'));
+      editingFile = null;
+    } else {
+      const blob=new Blob([getLines.join('\n')+'\n'],{type:'text/plain'});
+      const a=document.createElement('a'); a.href=URL.createObjectURL(blob);
+      a.download=gettingFile; a.click(); URL.revokeObjectURL(a.href);
+    }
     gettingFile=null; getLines=[]; return true;
   }
   if (gettingFile) { getLines.push(l); return true; }
   if (l.startsWith('SUBFILE START ')) { gettingFile=l.slice(14).trim(); getLines=[]; return true; }
   return false;
+}
+
+// ── On-page file/script editor (download via RFGET, re-upload via RFPUT) ──
+function openEditor(fname) {
+  editingFile = fname; gettingFile = fname; getLines = [];
+  send(`RFGET ${fname}`);
+}
+function newFile(promptMsg, defaultExt) {
+  let n = prompt(promptMsg); if (!n) return;
+  n = n.trim(); if (!n) return;
+  if (!n.includes('.')) n += defaultExt;
+  showEditor(n, '');
+}
+function showEditor(fname, text) {
+  $('editor-title').textContent = fname;
+  $('editor-text').value = text;
+  $('editor-overlay').classList.add('open');
+  $('editor-save').onclick = () => { putFile(fname, $('editor-text').value); closeEditor(); };
+}
+function closeEditor() { $('editor-overlay').classList.remove('open'); }
+$('editor-cancel').addEventListener('click', closeEditor);
+function putFile(fname, text) {
+  const lines = text.split('\n');
+  log(`> RFPUT ${fname} (${lines.length} lines)`, 'info');
+  send(`RFPUT ${fname}`);
+  for (const ln of lines) send(ln);
+  send('PUT END');
 }
 
 // Frequency Analyzer canvas
@@ -741,6 +806,15 @@ $('sgz-save').addEventListener('click', () => {
   const ts = Math.floor(Date.now()/1000);
   send(`RFSAVEB sgz_${ts}`);
 });
+$('rec-start').addEventListener('click', () => {
+  const n = $('rec-name').value.trim();
+  let cmd = 'RFREC START';
+  if (n) cmd += ` ${n}`;
+  cmd += sgzFreqArg();
+  send(cmd);
+});
+$('rec-stop').addEventListener('click', () => send('RFREC STOP'));
+$('rec-status').addEventListener('click', () => send('RFREC STATUS'));
 let rf_stream_active_flag = false;
 
 // ── RF Hunter ─────────────────────────────────────────────────────────
@@ -813,20 +887,22 @@ function maybeHandleScriptList(l) {
     const row = document.createElement('div');
     row.style.cssText = 'display:flex;gap:4px;margin:2px 0;align-items:center';
     row.innerHTML = `<span style="flex:2;font-size:12px">${fname}</span>
-      <button onclick="$('scr-name').value='${fname.replace('.scr','')}';$('scr-out').textContent='';send('SCRIPT RUN ${fname.replace('.scr','')}');" style="font-size:11px;padding:3px 8px">Run</button>`;
+      <button onclick="$('scr-name').value='${fname.replace('.scr','')}';$('scr-out').textContent='';send('SCRIPT RUN ${fname.replace('.scr','')}');" style="font-size:11px;padding:3px 8px">Run</button>
+      <button onclick="openEditor('${fname}')" style="font-size:11px;padding:3px 8px;background:#21262d">Edit</button>
+      <button onclick="send('RFRM ${fname}')" style="font-size:11px;padding:3px 8px;background:#b62324">Del</button>`;
     sf.appendChild(row);
     return true;
   }
   return false;
 }
 
-// Script .scr upload → send as multiple RFBUF-style lines (not supported natively)
-// Instead we just show how to upload; for now offer file text display
+// Script .scr upload → read the chosen file and RFPUT it to the device.
 $('scr-upload').addEventListener('change', async e => {
   const file = e.target.files[0]; if (!file) return;
-  const name = ($('scr-upload-name').value.trim() || file.name.replace(/\.scr|\.txt/,'')).slice(0,32);
+  let name = ($('scr-upload-name').value.trim() || file.name.replace(/\.scr$|\.txt$/,'')).slice(0,32);
+  if (!name.includes('.')) name += '.scr';
   const text = await file.text();
-  log(`Script "${name}" loaded locally (${text.split('\n').length} lines). To run, upload to SPIFFS via idf.py and use SCRIPT RUN ${name}.`, 'info');
+  putFile(name, text);
   e.target.value = '';
 });
 
