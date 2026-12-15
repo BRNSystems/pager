@@ -199,7 +199,7 @@
 #define BLE_CMD_MAX_LEN     220U          /* longest command line, sized for a short RFSEND */
 #endif
 #ifndef BLE_CMD_QUEUE_DEPTH
-#define BLE_CMD_QUEUE_DEPTH 4U
+#define BLE_CMD_QUEUE_DEPTH 16U       /* writes arriving while a long RF command blocks the main loop; 4 dropped them */
 #endif
 #ifndef BLE_PREFERRED_MTU
 #define BLE_PREFERRED_MTU   185           /* also set CONFIG_BT_NIMBLE_ATT_PREFERRED_MTU */

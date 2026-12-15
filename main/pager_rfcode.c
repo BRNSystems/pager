@@ -129,6 +129,11 @@ static bool decode_with(const uint16_t *widths_us, size_t count,
 {
     uint32_t best_code = 0, best_pulse = 0;
     unsigned best_repeats = 0;
+    size_t best_start = 0, best_len = 0;
+    /* Every matched run (start, end, code) so the trim span can cover all the
+     * repeated bursts of the winning code, not only the longest unbroken one. */
+    struct { size_t start, end; uint32_t code; } runs[24];
+    unsigned nruns = 0;
 
     for (size_t i = 0; i + 1U < count; i++) {
         uint32_t on = widths_us[i];
@@ -162,10 +167,18 @@ static bool decode_with(const uint16_t *widths_us, size_t count,
             j += 2U + nbits * 2U;
         }
 
+        if (nruns < sizeof(runs) / sizeof(runs[0])) {
+            runs[nruns].start = i;
+            runs[nruns].end = j;
+            runs[nruns].code = code;
+            nruns++;
+        }
         if (repeats > best_repeats) {
             best_repeats = repeats;
             best_code = code;
             best_pulse = pulse_us;
+            best_start = i;
+            best_len = j - i;
         }
 
         /* Skip past the full matched run to avoid re-processing it */
@@ -174,9 +187,21 @@ static bool decode_with(const uint16_t *widths_us, size_t count,
 
     if (best_repeats == 0U)
         return false;
+    /* Widen the kept span to the first and last run carrying the winning code:
+     * remotes often send several bursts separated by a longer gap, and the
+     * decoder run only covers one of them. */
+    size_t span_start = best_start, span_end = best_start + best_len;
+    for (unsigned r = 0; r < nruns; r++) {
+        if (runs[r].code != best_code)
+            continue;
+        if (runs[r].start < span_start) span_start = runs[r].start;
+        if (runs[r].end > span_end) span_end = runs[r].end;
+    }
     out->code = best_code;
     out->pulse_us = best_pulse;
     out->repeats = best_repeats;
+    out->start = span_start;
+    out->len = span_end - span_start;
     out->bits = p->bits ? p->bits : PAGER_RFCODE_BITS;
     strlcpy(out->name, p->name, sizeof(out->name));
     return true;

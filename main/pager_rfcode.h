@@ -32,6 +32,8 @@ typedef struct {
     uint32_t pulse_us;   /* base pulse width T this frame was sent at */
     unsigned repeats;    /* back-to-back identical frames found */
     unsigned bits;       /* bit count (12 or 24) */
+    size_t start;        /* index of the first matched width in the input */
+    size_t len;          /* widths covered by the matched repeats (0 = unknown) */
 } pager_rfcode_match_t;
 
 /* Scan widths_us (alternating on/off, starting "on") for the longest run of

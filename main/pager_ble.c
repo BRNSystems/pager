@@ -1,6 +1,9 @@
 #include "pager_ble.h"
 
 #include "pager_config.h"
+#if RFCAT_ENABLE && BLE_ALLOW_RFCAT
+#include "pager_rfcat.h"
+#endif
 
 #if BLE_ENABLE
 
@@ -188,21 +191,25 @@ static void advertise(void)
     ble_gap_adv_stop();
 
     struct ble_hs_adv_fields fields = {0};
+    /* The service UUID goes in the PRIMARY advertisement (flags 3 + UUID 18 bytes)
+     * and the name in the scan response. The phone app scans with a service-UUID
+     * filter; with the UUID only in the scan response, Android's (often hardware)
+     * filter only matched when the scan-response packet happened to be received,
+     * so the pager was intermittently "not found". */
     fields.flags = BLE_HS_ADV_F_DISC_GEN | BLE_HS_ADV_F_BREDR_UNSUP;
-    fields.name = (const uint8_t *)ble_svc_gap_device_name();
-    fields.name_len = strlen(ble_svc_gap_device_name());
-    fields.name_is_complete = 1;
+    fields.uuids128 = (ble_uuid128_t *)&uuid_service;
+    fields.num_uuids128 = 1;
+    fields.uuids128_is_complete = 1;
     if (ble_gap_adv_set_fields(&fields) != 0) {
         ESP_LOGE(TAG, "could not set advertising data");
         return;
     }
-    /* The 128-bit service UUID does not fit beside the name; put it in the scan response. */
     struct ble_hs_adv_fields rsp = {0};
-    rsp.uuids128 = (ble_uuid128_t *)&uuid_service;
-    rsp.num_uuids128 = 1;
-    rsp.uuids128_is_complete = 1;
+    rsp.name = (const uint8_t *)ble_svc_gap_device_name();
+    rsp.name_len = strlen(ble_svc_gap_device_name());
+    rsp.name_is_complete = 1;
     if (ble_gap_adv_rsp_set_fields(&rsp) != 0)
-        ESP_LOGW(TAG, "scan-response set failed; UUID may be missing");
+        ESP_LOGW(TAG, "scan-response set failed; name may be missing");
 
     struct ble_gap_adv_params params = {
         .conn_mode = BLE_GAP_CONN_MODE_UND,
@@ -315,9 +322,24 @@ void pager_ble_stop(void)
 
 bool pager_ble_next_command(char *out, size_t out_len)
 {
-    /* Watchdog: restart advertising if idle (not connected, not already advertising). */
-    if (active && conn_handle == BLE_HS_CONN_HANDLE_NONE && !ble_gap_adv_active())
-        advertise();
+    /* Watchdog: restart advertising if it has been off for a while with no
+     * connection. It must be debounced: the instant a phone connects, the
+     * controller stops advertising a few ms before the CONNECT event reaches
+     * gap_event(), and restarting advertising inside that window (this runs
+     * every main-loop pass) disrupted the connection setup -- that was the
+     * "hit or miss" connecting and the burst of 'advertising failed' lines. */
+    static TickType_t adv_idle_since;
+    if (active && conn_handle == BLE_HS_CONN_HANDLE_NONE && !ble_gap_adv_active()) {
+        TickType_t now = xTaskGetTickCount();
+        if (!adv_idle_since)
+            adv_idle_since = now ? now : 1;
+        else if ((TickType_t)(now - adv_idle_since) >= pdMS_TO_TICKS(2500)) {
+            adv_idle_since = 0;
+            advertise();
+        }
+    } else {
+        adv_idle_since = 0;
+    }
 
     cmd_t cmd;
     if (!cmd_queue || xQueueReceive(cmd_queue, &cmd, 0) != pdTRUE)
@@ -328,6 +350,22 @@ bool pager_ble_next_command(char *out, size_t out_len)
 
 void pager_ble_send(const char *text)
 {
+    /* Mirror every reply to the USB console as "< line" so the serial console
+     * is two-way (and replies are visible in idf.py monitor even when no phone
+     * is subscribed). Skipped while the binary rfcat bridge owns the link. */
+#if RFCAT_ENABLE && BLE_ALLOW_RFCAT
+    if (text && !pager_rfcat_active())
+#else
+    if (text)
+#endif
+    {
+        for (const char *l = text; *l;) {
+            const char *nl = strchr(l, '\n');
+            int n = nl ? (int)(nl - l) : (int)strlen(l);
+            if (n > 0) printf("< %.*s\n", n, l);
+            l += n + (nl ? 1 : 0);
+        }
+    }
     if (!active || !subscribed || !text || !link_authorized())
         return;
     size_t len = strlen(text);

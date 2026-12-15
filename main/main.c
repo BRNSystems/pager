@@ -63,6 +63,17 @@
 
 static const char *TAG = "pager";
 
+/* Heap-integrity checkpoint (needs CONFIG_HEAP_POISONING_COMPREHENSIVE to be
+ * meaningful): logs the first step after which the heap is found corrupt. */
+#include "esp_heap_caps.h"
+static void heap_checkpoint(const char *where)
+{
+    if (!heap_caps_check_integrity_all(true))
+        ESP_LOGE(TAG, "HEAP CORRUPT after %s", where);
+    else
+        ESP_LOGI(TAG, "heap ok after %s", where);
+}
+
 #define OWN_RIC_VALUE_NVS_KEY "own_ric32"
 #define FREQ_NVS_KEY "freq_hz"
 #define FILTER_NVS_KEY "monitor"
@@ -2122,6 +2133,16 @@ static bool rf_raw_report_decode(void)
                          (unsigned long)m.code, (unsigned long)m.pulse_us,
                          m.repeats, m.bits);
         any = true;
+        /* A raw capture also holds receiver noise before and after the
+         * remote's burst; replaying it re-transmits that noise. Keep only the
+         * decoded frames so RFPLAY/RFSAVE/replay send just the signal. */
+        if (m.len >= 8U && m.len < rf_raw_count) {
+            size_t before = rf_raw_count;
+            memmove(rf_raw_widths, rf_raw_widths + m.start, m.len * sizeof(rf_raw_widths[0]));
+            rf_raw_count = m.len;
+            pager_ble_printf("TRIMMED %u -> %u PULSES (noise removed)\n",
+                             (unsigned)before, (unsigned)rf_raw_count);
+        }
     }
 #if RF_MANCHESTER_ENABLE
     pager_rfcode_match_t mm;
@@ -2172,6 +2193,45 @@ static bool rf_raw_report_decode(void)
     return any;
 }
 
+/* Write straight to the file descriptor instead of through stdio.
+ * The libc stdio path used here (many small fprintf/fputs/fputc calls) was
+ * measured overflowing the FILE buffer by one byte on fclose(), corrupting the
+ * heap and crashing the chip a moment later. Building a line in a local buffer
+ * and write()ing it avoids that path entirely. */
+static void file_write_all(FILE *f, const char *data, size_t len)
+{
+    int fd = fileno(f);
+    while (len) {
+        ssize_t w = write(fd, data, len);
+        if (w <= 0)
+            break;
+        data += w;
+        len -= (size_t)w;
+    }
+}
+
+/* Flipper-style RAW .sub text of rf_raw_widths, written to an open file. */
+static void write_raw_sub(FILE *f)
+{
+    char buf[160];
+    int n = snprintf(buf, sizeof(buf),
+                     "Filetype: Flipper SubGhz RAW File\nVersion: 1\nFrequency: %lu\n"
+                     "Preset: FuriHalSubGhzPresetOok650Async\nProtocol: RAW\n",
+                     (unsigned long)rf_raw_freq_hz);
+    file_write_all(f, buf, (size_t)n);
+    char line[10 + 80 * 8 + 2];   /* "RAW_Data:" + 80 x " -65535" + "\n" */
+    for (size_t si = 0; si < rf_raw_count; ) {
+        size_t pos = (size_t)snprintf(line, sizeof(line), "RAW_Data:");
+        for (unsigned col = 0; col < 80U && si < rf_raw_count; col++, si++) {
+            int sign = ((si & 1U) == 0U) ? 1 : -1;
+            pos += (size_t)snprintf(line + pos, sizeof(line) - pos, " %d",
+                                    sign * (int)(uint32_t)rf_raw_widths[si]);
+        }
+        line[pos++] = '\n';
+        file_write_all(f, line, pos);
+    }
+}
+
 /* Auto-save rf_raw_widths to SPIFFS (called after long captures). */
 static void rf_raw_autosave(void)
 {
@@ -2180,17 +2240,7 @@ static void rf_raw_autosave(void)
              (unsigned long)(xTaskGetTickCount() / 1000U));
     FILE *f = fopen(fname, "w");
     if (!f) return;
-    fprintf(f, "Filetype: Flipper SubGhz RAW File\nVersion: 1\n");
-    fprintf(f, "Frequency: %lu\n", (unsigned long)rf_raw_freq_hz);
-    fprintf(f, "Preset: FuriHalSubGhzPresetOok650Async\nProtocol: RAW\n");
-    for (size_t si = 0; si < rf_raw_count; ) {
-        fputs("RAW_Data:", f);
-        for (unsigned col = 0; col < 80U && si < rf_raw_count; col++, si++) {
-            int sign = ((si & 1U) == 0U) ? 1 : -1;
-            fprintf(f, " %d", sign * (int)(uint32_t)rf_raw_widths[si]);
-        }
-        fputc('\n', f);
-    }
+    write_raw_sub(f);
     fclose(f);
     pager_ble_printf("AUTO-SAVED %s (%u pulses)\n",
                      fname + 8U /* skip "/spiffs/" */, (unsigned)rf_raw_count);
@@ -2918,8 +2968,8 @@ static void rfput_feed_line(const char *line)
         pager_ble_send("ERR PUT TOO LARGE, ABORTED\n");
         return;
     }
-    fputs(line, rfput_fp);
-    fputc('\n', rfput_fp);
+    file_write_all(rfput_fp, line, strlen(line));
+    file_write_all(rfput_fp, "\n", 1);
     rfput_lines++;
 }
 #endif /* RF_RAW_ENABLE && BLE_ALLOW_RF_RAW */
@@ -3138,6 +3188,7 @@ static void ble_handle_command(char *line)
             pager_ble_send("ERR NO CAPTURE YET\n");
             return;
         }
+        heap_checkpoint("before RFPLAY");
         pager_ble_send(secs ? "PLAYING (REPEAT)\n" : "PLAYING\n");
         rf_raw_begin();
         uint32_t play_freq = freq_hz ? freq_hz : rf_raw_freq_hz;
@@ -3152,6 +3203,7 @@ static void ble_handle_command(char *line)
         } while (secs && err == ESP_OK &&
                  (int32_t)(xTaskGetTickCount() - play_deadline) < 0);
         rf_raw_end();
+        heap_checkpoint("RFPLAY transmit");
         if (err == ESP_OK)
             pager_ble_printf("OK PLAYED %u TIME%s\n", play_times,
                              play_times != 1U ? "S" : "");
@@ -3660,8 +3712,11 @@ static void ble_handle_command(char *line)
                     pager_ble_printf("OK CAPTURED %u PULSES\n",
                                      (unsigned)rf_raw_count);
 #if RF_PRINCETON_ENABLE
+                    heap_checkpoint("RFWAIT capture");
                     if (rf_raw_count > 0U) rf_raw_report_decode();
+                    heap_checkpoint("decode+trim");
                     if (rf_raw_count > 50U) rf_raw_autosave();
+                    heap_checkpoint("autosave");
 #endif
                 }
             }
@@ -3880,7 +3935,8 @@ static void ble_handle_command(char *line)
                 *next++ = '\0';
             bool ok = (field == 0) ? parse_u32(tok, 0xFFFFU, &pulse_us) :
                       (field == 1) ? parse_u32(tok, RF_PRINCETON_MAX_REPEATS, &repeats) :
-                      (field == 2) ? parse_frequency(tok, &freq_hz) :
+                      (field == 2) ? (!strcmp(tok, "0") ? (freq_hz = 0, true)  /* 0 = current freq */
+                                   : parse_frequency(tok, &freq_hz)) :
                       (field == 3) ? parse_u32(tok, 60U, &secs) : false;
             if (!ok || field > 3) {
                 pager_ble_send("ERR USAGE: RFCODESEND <protocol> <hex> [T us] [repeats] [MHz] [secs]\n");
@@ -4046,17 +4102,7 @@ static void ble_handle_command(char *line)
                      (unsigned long)(xTaskGetTickCount() / 1000U));
         FILE *f = fopen(fname, "w");
         if (!f) { pager_ble_printf("ERR OPEN FAILED %s\n", fname); return; }
-        fprintf(f, "Filetype: Flipper SubGhz RAW File\nVersion: 1\n");
-        fprintf(f, "Frequency: %lu\n", (unsigned long)rf_raw_freq_hz);
-        fprintf(f, "Preset: FuriHalSubGhzPresetOok650Async\nProtocol: RAW\n");
-        for (size_t si = 0; si < rf_raw_count; ) {
-            fputs("RAW_Data:", f);
-            for (unsigned col = 0; col < 80U && si < rf_raw_count; col++, si++) {
-                int sign = ((si & 1U) == 0U) ? 1 : -1;
-                fprintf(f, " %d", sign * (int)(uint32_t)rf_raw_widths[si]);
-            }
-            fputc('\n', f);
-        }
+        write_raw_sub(f);
         fclose(f);
         pager_ble_printf("OK SAVED %s (%u pulses)\n",
                          fname + 8U /* skip "/spiffs/" */, (unsigned)rf_raw_count);

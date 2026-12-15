@@ -159,6 +159,7 @@ esp_err_t pager_ook_capture(spi_device_handle_t radio, gpio_num_t data_gpio,
     cap_count = 0;
     cap_max = max_widths;
     cap_last_edge_us = esp_timer_get_time();
+    int initial_level = gpio_get_level(data_gpio);
     gpio_isr_handler_add(data_gpio, capture_isr, (void *)(intptr_t)data_gpio);
 
     vTaskDelay(pdMS_TO_TICKS(duration_ms));
@@ -168,9 +169,15 @@ esp_err_t pager_ook_capture(spi_device_handle_t radio, gpio_num_t data_gpio,
     if (isr_service_new)
         gpio_uninstall_isr_service();
 
-    size_t count = cap_count;
-    for (size_t i = 0; i < count; i++)
-        out_widths_us[i] = widths32[i] > 0xFFFFU ? 0xFFFFU : (uint16_t)widths32[i];
+    /* widths32[0] is the time from capture start to the first edge. If the
+     * line was idle-low that is a gap, not carrier; drop it so index 0 is
+     * "carrier on", which is what pager_ook_transmit() expects on replay. */
+    size_t first = (initial_level == 0 && cap_count > 0) ? 1U : 0U;
+    size_t count = cap_count - first;
+    for (size_t i = 0; i < count; i++) {
+        uint32_t w = widths32[i + first];
+        out_widths_us[i] = w > 0xFFFFU ? 0xFFFFU : (uint16_t)w;
+    }
     *out_count = count;
     free(widths32);
 
@@ -202,11 +209,19 @@ esp_err_t pager_ook_transmit(spi_device_handle_t radio, gpio_num_t data_gpio,
     if (err != ESP_OK)
         return err;
 
+    /* FREND0 resets to 0x10 (PA_POWER=0): ASK/OOK would then only ever use
+     * PATABLE[0], which is the "off" entry, so nothing was transmitted.
+     * PA_POWER=1 makes OOK send PATABLE[0] for 0 and PATABLE[1] for 1. */
+    uint8_t saved_frend0 = 0x10;
+    spi_read(radio, 0x22, &saved_frend0);
+
     spi_strobe(radio, 0x36); /* SIDLE */
     if (freq_hz)
         apply_frequency(radio, freq_hz);
     spi_write(radio, 0x12, CC_MDMCFG2_OOK);
-    spi_write(radio, 0x02, 0x0E); /* GDO0: asynchronous serial input */
+    spi_write(radio, 0x22, 0x11); /* FREND0: PA_POWER = 1 */
+    spi_write(radio, 0x02, 0x2E); /* GDO0: high-Z -- the ESP drives it as async TX data.
+                                   * 0x0E is carrier-sense OUTPUT and would fight the ESP pin. */
     pa_table_write(radio, 0x00, TX_PATABLE_VALUE); /* PATABLE[0]=off, [1]=on */
     gpio_set_direction(data_gpio, GPIO_MODE_OUTPUT);
     gpio_set_level(data_gpio, 0);
@@ -214,12 +229,29 @@ esp_err_t pager_ook_transmit(spi_device_handle_t radio, gpio_num_t data_gpio,
     vTaskDelay(pdMS_TO_TICKS(5));
     spi_strobe(radio, 0x35); /* STX */
 
+    /* STX returns before the PLL has settled (auto-calibration on the
+     * IDLE->TX transition takes ~0.7 ms). Starting the pulse train
+     * immediately would clip the first pulses, so wait for MARCSTATE=TX. */
+    {
+        int64_t settle_deadline = esp_timer_get_time() + 5000;
+        uint8_t marc = 0;
+        do {
+            uint8_t tx[2] = {(uint8_t)(0x35U | 0xC0U), 0}; /* status reg: burst+read */
+            uint8_t rx[2] = {0};
+            spi_transaction_t t = {.length = 16, .tx_buffer = tx, .rx_buffer = rx};
+            spi_device_polling_transmit(radio, &t);
+            marc = rx[1] & 0x1FU;
+        } while (marc != 0x13U && esp_timer_get_time() < settle_deadline);
+    }
+
     tx_start_us = esp_timer_get_time();
     int64_t due = tx_start_us;
     for (size_t i = 0; i < count; i++)
         ook_pulse(data_gpio, (i & 1U) == 0U, widths_us[i], &due);
     gpio_set_level(data_gpio, 0);
 
+    spi_strobe(radio, 0x36); /* SIDLE before touching FREND0 */
+    spi_write(radio, 0x22, saved_frend0);
     restore_rx(radio, data_gpio, &saved);
     return ESP_OK;
 }
