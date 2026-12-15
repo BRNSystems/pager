@@ -362,6 +362,7 @@ internal fun MainActivity.buildToolsPanel() = panel {
     addView(sectionLabel("Frequency Analyzer"))
     val faCenterF = field("Center MHz", InputType.TYPE_CLASS_NUMBER or InputType.TYPE_NUMBER_FLAG_DECIMAL).apply { hint = "433.92" }
     val faStepF   = field("Step kHz",   InputType.TYPE_CLASS_NUMBER).apply { hint = "50" }
+    faCenterField = faCenterF; faStepField = faStepF
     addView(hrow(chip("Center"), faCenterF wt 2f, chip("Step kHz"), faStepF wt 1f))
     addView(hrow(
         primaryBtn("FA start") {

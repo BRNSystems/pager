@@ -34,6 +34,7 @@ class MainActivity : AppCompatActivity() {
         private val SENSOR_RE    = Regex("""^SENSOR ([A-Z0-9\-]+) (.+)$""")
         private val AUTO_RE      = Regex("""^AUTO(?:-SAVED)? ([A-Z0-9\-]+) ([0-9A-Fa-f]+)""")
         private val HUNT_NEW_RE  = Regex("""^RFHUNT (?:NEW|HIT|UPDATE|R) (\S+) CODE=([0-9A-Fa-f]+)(?:\s+T=(\d+)us)?(?:\s+HITS=(\d+))?""")
+        private val FILE_CHANGED_RE = Regex("""^OK (SAVED|DELETED) (\S+)""")
         private val STATUS_RE    = Regex("""^FREQ ([\d.]+) MHZ MYRIC (\d+) FILTER (ALL|MY) BAUD (\d+) HIST (\d+)(?: BAT (\d+)%)?""")
         private val HIST_RE      = Regex("""^H(\d+) (\d+) (.*)$""")
         private val RICS_RE      = Regex("""^(\d+) (.+)$""")
@@ -80,6 +81,8 @@ class MainActivity : AppCompatActivity() {
     internal lateinit var ricsBox: LinearLayout
     internal lateinit var presetSpinner: Spinner
     internal var collectingRics = false
+    internal lateinit var faCenterField: EditText
+    internal lateinit var faStepField: EditText
     internal val replyBoxes = mutableMapOf<String, ReplyBox>()
     private var activeReply: ReplyBox? = null
     // capture
@@ -430,6 +433,11 @@ class MainActivity : AppCompatActivity() {
         if (collectingRics) RICS_RE.matchEntire(line)?.let { m ->
             addRicRow(m.groupValues[1], m.groupValues[2]); log(line); return
         }
+        FILE_CHANGED_RE.find(line)?.let { m ->
+            val name = m.groupValues[2].lowercase()
+            autoHandler.postDelayed({ if (name.endsWith(".scr")) refreshScripts() else refreshFiles() }, 300)
+        }
+        if (line == "OK CLEARED") autoHandler.postDelayed({ send("STATUS", silent = true) }, 300)
         STATUS_RE.find(line)?.let { m ->
             val bat = m.groupValues[6].let { if (it.isNotEmpty()) "  ·  BAT $it%" else "" }
             runOnUiThread {
@@ -438,12 +446,14 @@ class MainActivity : AppCompatActivity() {
                     "${m.groupValues[5]} stored$bat"
                 pagerInfo.visibility = View.VISIBLE
                 syncFrequency(m.groupValues[1])
+                if (ricField.str().isEmpty() && m.groupValues[2] != "0") ricField.setText(m.groupValues[2])
             }
             reply(line); return
         }
         HIST_RE.matchEntire(line)?.let { m ->
             runOnUiThread {
                 if (m.groupValues[1] == "0") histBox.removeAllViews()
+                if (m.groupValues[1] == "0" && ricField.str().isEmpty()) ricField.setText(m.groupValues[2])
                 histBox.addView(listRow("${m.groupValues[2]}  ${m.groupValues[3]}") {
                     ricField.setText(m.groupValues[2])
                 })
@@ -572,7 +582,7 @@ class MainActivity : AppCompatActivity() {
         log(line)
         val b = activeReply ?: return
         runOnUiThread {
-            b.lines.addLast(line); while (b.lines.size > 12) b.lines.removeFirst()
+            b.lines.addLast(interpretReply(line)); while (b.lines.size > 12) b.lines.removeFirst()
             renderReply(b)
         }
     }
@@ -584,8 +594,10 @@ class MainActivity : AppCompatActivity() {
             if (i > 0) sb.append('\n')
             val start = sb.length; sb.append(l)
             val col = when {
-                l.startsWith("ERR") -> "#f85149"
-                l.startsWith("OK") -> "#3fb950"
+                l.startsWith("✗") -> "#f85149"
+                l.startsWith("✓") -> "#3fb950"
+                l.startsWith("⚠") -> "#d29922"
+                l.startsWith("…") -> "#58a6ff"
                 else -> null
             }
             if (col != null) sb.setSpan(android.text.style.ForegroundColorSpan(Color.parseColor(col)),
@@ -607,17 +619,7 @@ class MainActivity : AppCompatActivity() {
             .also { it.topMargin = dp(3) }
     }
 
-    /** Point the frequency selector at what the device reports. */
-    private fun syncFrequency(mhz: String) {
-        val f = mhz.toDoubleOrNull() ?: return
-        val ad = freqSpinner.adapter
-        for (i in 0 until ad.count) {
-            val v = (ad.getItem(i) as String).substringBefore(" ").toDoubleOrNull() ?: continue
-            if (kotlin.math.abs(v - f) < 0.0005) { freqSpinner.setSelection(i); return }
-        }
-        freqSpinner.setSelection(ad.count - 1)       // Custom…
-        freqCustomField.setText(mhz)
-    }
+    private fun syncFrequency(mhz: String) = applyFrequency(mhz)
 
     private fun handleHuntLine(line: String) {
         HUNT_NEW_RE.find(line)?.let { m ->
@@ -646,6 +648,34 @@ class MainActivity : AppCompatActivity() {
             Color.parseColor(if (on) "#3fb950" else "#f85149"))
         connectBtn.text = if (on) "Disconnect" else "Connect"
         actionButtons.forEach { it.isEnabled = on }
+        autoHandler.removeCallbacksAndMessages(null)
+        if (on) autoRead()
+    }
+
+    // ── Automatic reads ────────────────────────────────────────────────────
+    private val autoHandler = android.os.Handler(android.os.Looper.getMainLooper())
+
+    /** Queue [cmds] spaced out so each reply lands before the next command;
+     *  silent = reply fills cards/lists/fields but not the section boxes. */
+    private fun autoSend(vararg cmds: () -> Unit) {
+        cmds.forEachIndexed { i, c -> autoHandler.postDelayed(c, 500L + i * 450L) }
+    }
+
+    /** Read device state right after connecting so every tab starts populated. */
+    private fun autoRead() = autoSend(
+        { send("STATUS", silent = true) },
+        { send("HIST 5", silent = true) },
+        { collectingRics = true; ricsBox.removeAllViews(); send("RICS", silent = true) },
+        { refreshFiles() },
+        { refreshScripts() },
+        { send("RFPRESET", silent = true) },
+    )
+
+    internal fun refreshFiles() {
+        collectingFileList = true; fileBrowser.removeAllViews(); send("RFLS", silent = true)
+    }
+    internal fun refreshScripts() {
+        collectingScriptList = true; scrFiles.removeAllViews(); send("SCRIPT LIST", silent = true)
     }
 
     private fun ensurePermissions() {
@@ -666,10 +696,10 @@ class MainActivity : AppCompatActivity() {
     // Thin facade: every button/panel in this app calls send(cmd) the same
     // way regardless of where the BLE link itself lives. internal, not
     // private: called from the UiDsl.kt/Panels.kt extension functions.
-    internal fun send(cmd: String) {
+    internal fun send(cmd: String, silent: Boolean = false) {
         // Route this command's replies to the box under the buttons that sent it.
         val kw = cmd.trim().substringBefore(' ').uppercase()
-        activeReply = REPLY_ROUTES[kw]?.firstNotNullOfOrNull { t ->
+        activeReply = if (silent) null else REPLY_ROUTES[kw]?.firstNotNullOfOrNull { t ->
             replyBoxes[t]?.takeIf { it.label.isShown }
         }?.also { b -> b.lines.clear(); runOnUiThread { renderReply(b) } }
         if (!cmd.startsWith("RICS")) collectingRics = false
