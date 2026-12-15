@@ -22,6 +22,8 @@
 #include <stdbool.h>
 #include <string.h>
 #include <stdlib.h>
+#include <unistd.h>
+#include <fcntl.h>
 #include <strings.h>
 #include <dirent.h>
 #include <sys/stat.h>
@@ -4691,11 +4693,51 @@ static void ble_service(void)
     }
 }
 
+/* Plain-text command console on the same USB-Serial/JTAG link idf.py
+ * monitor uses: every BLE command (FREQ, SEND, RFCAP, RFCAT ON, ...)
+ * also works from a terminal with no phone/BLE involved. This is also
+ * what makes tools/rfcat_serial_shim.py's enable_bridge() work: it
+ * writes "RFCAT ON\n" to the serial port expecting exactly this reader
+ * to pick it up and flip the link into the rfcat binary bridge, which
+ * then takes stdin over for itself (see the pager_rfcat_active() guard
+ * below) -- without this, that write had nowhere to go. Replies aren't
+ * echoed back here (pager_ble_send only notifies BLE), but RFCAT ON's
+ * own ESP_LOGW confirmation prints before logging is turned down, and
+ * anything else can be confirmed with the matching STATUS command. */
+static void serial_console_service(void)
+{
+#if RFCAT_ENABLE && BLE_ALLOW_RFCAT
+    if (pager_rfcat_active())
+        return; /* stdin belongs to the binary frame reader now */
+#endif
+    static char buf[BLE_CMD_MAX_LEN];
+    static size_t len;
+    uint8_t c;
+    while (read(fileno(stdin), &c, 1) == 1) {
+        if (c == '\n' || c == '\r') {
+            if (len) {
+                buf[len] = '\0';
+                ble_handle_command(buf);
+                len = 0;
+            }
+        } else if (len + 1 < sizeof(buf)) {
+            buf[len++] = (char)c;
+        }
+    }
+}
+
 /* -------------------------------- main -------------------------------- */
 
 void app_main(void)
 {
     ESP_LOGI(TAG, "ESP32-H2 POCSAG pager receiver");
+    /* Non-blocking so serial_console_service()'s poll-every-loop read()
+     * never stalls the main loop waiting for a byte that isn't coming. */
+    {
+        int fd = fileno(stdin);
+        int flags = fcntl(fd, F_GETFL, 0);
+        fcntl(fd, F_SETFL, flags | O_NONBLOCK);
+    }
     history_storage_init();
 #if RF_RAW_ENABLE && RF_LOG_ENABLE
     rf_log_load();
@@ -4776,6 +4818,7 @@ void app_main(void)
         }
 
         ble_service();
+        serial_console_service();
 #if RF_RAW_ENABLE && RF_LOG_ENABLE
         if (rf_log_active)
             rf_log_poll();

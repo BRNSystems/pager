@@ -29,8 +29,11 @@ scattered through `main.c`.
 
 ## Data flow for a typical RF capture command
 
-1. A phone (via `companion/index.html` or `companion-android/`) writes a
-   command string to the NUS RX characteristic.
+1. A phone (via `companion/index.html` or `companion-android/`, or
+   `tools/urh_bridge.py`) writes a command string to the NUS RX
+   characteristic — or, over the USB-Serial/JTAG link instead of BLE,
+   `serial_console_service()` reads one straight off stdin (used by
+   `tools/rfcat_serial_shim.py` to flip `RFCAT ON` with no BLE step).
 2. `pager_ble.c` buffers it; `main.c`'s `ble_service()` pulls whole lines
    out with `pager_ble_next_command()` and hands each to
    `ble_handle_command()`.

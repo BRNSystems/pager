@@ -7,7 +7,7 @@ For deeper reference docs beyond this overview, see `docs/`:
 - [`docs/BLE_PROTOCOL.md`](docs/BLE_PROTOCOL.md) — full BLE command reference.
 - [`docs/SCRIPTING.md`](docs/SCRIPTING.md) — `.scr` script language reference.
 - [`docs/COMPANION_APPS.md`](docs/COMPANION_APPS.md) — web and Android companion app structure.
-- [`docs/TOOLS.md`](docs/TOOLS.md) — `tools/rfcat_serial_shim.py`.
+- [`docs/TOOLS.md`](docs/TOOLS.md) — `tools/rfcat_serial_shim.py`, `tools/urh_bridge.py`.
 
 ## Hardware Pins
 
@@ -191,7 +191,9 @@ The ESP32-H2 has 4 MB of flash, and `sdkconfig` now sets the ESP image header fl
 
 An optional NimBLE peripheral lets a phone read incoming pages and control the device. It exposes the Nordic UART Service (`6E400001-B5A3-F393-E0A9-E50E24DCCA9E`), so generic apps such as nRF Connect or Serial Bluetooth Terminal work: write text commands to the RX characteristic, subscribe to the TX characteristic for replies and pages.
 
-BLE is **off at first boot** (`BLE_DEFAULT_ENABLE 0`). Turn it on from the menu (`BLE: ON/OFF`); the choice is saved in NVS. While a phone is connected the MCU cannot light-sleep; while merely advertising it still can (BLE sleep + BT wakeup), at the cost of some current and connection latency. Set `BLE_ENABLE 0` to compile it out.
+BLE is **on at first boot** (`BLE_DEFAULT_ENABLE 1`); toggle it from the menu (`BLE: ON/OFF`) and the choice is saved in NVS. While a phone is connected the MCU cannot light-sleep; while merely advertising it still can (BLE sleep + BT wakeup), at the cost of some current and connection latency. Set `BLE_ENABLE 0` to compile it out.
+
+The exact same command language also works as a plain-text console on the USB-Serial/JTAG link `idf.py monitor` uses (one command per line) — no phone or BLE pairing needed for commands that don't need to see a reply (`FREQ 433.92`, `RFCAT ON`, `SLEEP ON`, ...). Replies currently only go out over BLE notify (`pager_ble_send`), so a serial-only session is send-only; anything that needs to see output back should still use a BLE companion app or `nRF Connect`. This is what lets `tools/rfcat_serial_shim.py`'s `enable_bridge()` turn the rfcat bridge on over the same cable used for flashing, with no BLE step at all.
 
 **Pairing:** with `BLE_REQUIRE_PAIRING 1` (default) every command needs an encrypted, authenticated link, because a command can key the transmitter. When a phone pairs, the OLED wakes and shows a 6-digit PIN to enter on the phone. Bonds are stored in NVS. `BLE_FIXED_PASSKEY` can set a fixed PIN for testing, but it is weak.
 
@@ -395,6 +397,22 @@ d = PagerRfCat("/dev/ttyACM0")        # after
 
 No rolling-code support here either: `RFxmit`/`RFrecv` move exactly the
 bytes handed to them.
+
+### Universal Radio Hacker (URH)
+
+No bridge needed for offline analysis: `RFSAVE` writes captures as
+Flipper Zero's `.sub` RAW text format, which URH opens natively (File ->
+Open, no conversion) — pull one off the device with either companion
+app's file browser or `RFGET` and load it straight into URH.
+
+For a live one-shot push into a running URH session instead,
+`tools/urh_bridge.py` (needs `bleak`: `pip install bleak`) triggers an
+`RFCAP` over BLE, turns the pulse widths into a synthetic IQ recording,
+and writes a `.complex` file and/or pushes it to URH's Network SDR
+Interface (its own TCP protocol — confirmed against URH's source, not
+rtl_tcp-compatible; URH only processes the batch once the connection
+closes, so this is "one capture at a time", not continuous streaming).
+See the script's own docstring and `docs/TOOLS.md` for the detail.
 
 Each decoded page is pushed to the phone as `RX <ric> F<function> <text>`. Commands are case-insensitive and need no line ending. `BLE_ALLOW_TX` and `BLE_ALLOW_CONFIG` can disable SEND or the config commands at build time.
 

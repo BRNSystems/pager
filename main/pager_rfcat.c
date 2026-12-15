@@ -6,7 +6,6 @@
 #include <string.h>
 #include <stdio.h>
 #include <unistd.h>
-#include <fcntl.h>
 #include "esp_log.h"
 
 static const char *TAG = "rfcat";
@@ -73,11 +72,9 @@ bool pager_rfcat_start(void)
     if (s_active)
         return true;
 
-    /* Make stdin (the console's USB-Serial/JTAG fd) non-blocking so
-     * service() can poll it from the main loop instead of stalling it. */
-    int fd = fileno(stdin);
-    int flags = fcntl(fd, F_GETFL, 0);
-    fcntl(fd, F_SETFL, flags | O_NONBLOCK);
+    /* stdin is already non-blocking (app_main sets it once at boot, so
+     * the plain-text serial console in main.c can poll it too -- see
+     * serial_console_service()); nothing to do here for that anymore. */
 
     /* Turn log output on this same link down so plain-text log lines
      * don't land inside a binary frame; restored (to the project's
@@ -94,9 +91,8 @@ void pager_rfcat_stop(void)
     if (!s_active)
         return;
     esp_log_level_set("*", ESP_LOG_INFO);
-    int fd = fileno(stdin);
-    int flags = fcntl(fd, F_GETFL, 0);
-    fcntl(fd, F_SETFL, flags & ~O_NONBLOCK);
+    /* stdin stays non-blocking -- the plain-text serial console in
+     * main.c needs it that way too, not just this bridge. */
     s_active = false;
     ESP_LOGI(TAG, "rfcat bridge down, console logging restored");
 }

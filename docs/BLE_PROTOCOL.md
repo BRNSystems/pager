@@ -9,6 +9,14 @@ companion (`companion/index.html`), the Android companion
 (`companion-android/`), the CLI tab in both, and `.scr` scripts (see
 `docs/SCRIPTING.md`) — there is only one command language.
 
+The same dispatcher is also reachable as a plain-text console on the
+USB-Serial/JTAG link `idf.py monitor` uses (`serial_console_service()`
+in `main.c`): one command per line, no BLE/pairing needed. Replies still
+only go out over BLE notify, so this transport is send-only — fine for
+`RFCAT ON` (which `tools/rfcat_serial_shim.py` relies on) or other
+fire-and-forget commands, not for anything where you need to see the
+reply.
+
 Send `HELP` to get the device's own (always up to date) summary; this
 file adds the behavioral notes the one-line summary doesn't have room
 for. Commands under a `#if ... ENABLE` feature flag only exist in builds
