@@ -1,0 +1,137 @@
+package dev.brn.h2pager
+
+import android.graphics.Color
+import android.graphics.drawable.GradientDrawable
+import android.text.InputType
+import android.view.View
+import android.view.ViewGroup
+import android.widget.ArrayAdapter
+import android.widget.Button
+import android.widget.EditText
+import android.widget.LinearLayout
+import android.widget.Spinner
+import android.widget.TextView
+
+/**
+ * Small hand-rolled view-building DSL (no XML layouts in this app) used
+ * by Panels.kt. Extension functions on MainActivity so they can live in
+ * their own file -- see the split note above MainActivity.onCreate.
+ */
+
+internal val MainActivity.MATCH: Int get() = ViewGroup.LayoutParams.MATCH_PARENT
+
+internal fun MainActivity.dp(n: Int) = (n * resources.displayMetrics.density).toInt()
+
+internal fun MainActivity.roundRect(color: Int, radiusPx: Int) = GradientDrawable().apply {
+    setColor(color); cornerRadius = radiusPx.toFloat()
+}
+
+internal fun MainActivity.circle(color: Int) = GradientDrawable().apply {
+    shape = GradientDrawable.OVAL; setColor(color)
+}
+
+internal fun MainActivity.cardBg() = GradientDrawable().apply {
+    setColor(Color.parseColor("#161b22"))
+    cornerRadius = dp(6).toFloat()
+    setStroke(dp(1), Color.parseColor("#30363d"))
+}
+
+internal fun MainActivity.sectionLabel(text: String) = TextView(this).apply {
+    this.text = text; textSize = 12f
+    setTextColor(Color.parseColor("#8b949e"))
+    setPadding(0, dp(14), 0, dp(4))
+}
+
+internal fun MainActivity.divider() = View(this).apply {
+    layoutParams = LinearLayout.LayoutParams(MATCH, dp(1)).also { it.topMargin = dp(10); it.bottomMargin = dp(2) }
+    setBackgroundColor(Color.parseColor("#21262d"))
+}
+
+internal fun MainActivity.spacer(h: Int = dp(8)) = View(this).apply {
+    layoutParams = LinearLayout.LayoutParams(1, h)
+}
+
+/** Small label chip: used as inline field labels. */
+internal fun MainActivity.chip(text: String) = TextView(this).apply {
+    this.text = text; textSize = 11f; setPadding(dp(2), 0, dp(6), 0)
+    setTextColor(Color.parseColor("#8b949e"))
+    layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT)
+}
+
+internal fun MainActivity.spin(items: Array<String>) = Spinner(this).apply {
+    adapter = ArrayAdapter(this@spin, android.R.layout.simple_spinner_dropdown_item, items)
+}
+
+internal fun MainActivity.field(hint: String, type: Int = InputType.TYPE_CLASS_TEXT) = EditText(this).apply {
+    this.hint = hint; inputType = type
+    setTextColor(Color.WHITE); setHintTextColor(Color.parseColor("#555555"))
+    background = roundRect(Color.parseColor("#161b22"), dp(6))
+    setPadding(dp(10), dp(10), dp(10), dp(10))
+}
+
+internal fun MainActivity.hrow(vararg views: View): LinearLayout {
+    val l = LinearLayout(this).apply {
+        orientation = LinearLayout.HORIZONTAL
+        layoutParams = LinearLayout.LayoutParams(MATCH, ViewGroup.LayoutParams.WRAP_CONTENT).also { it.topMargin = dp(4) }
+    }
+    views.forEach { l.addView(it) }
+    return l
+}
+
+internal infix fun View.wt(w: Float): View {
+    layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, w)
+    return this
+}
+internal infix fun Spinner.wt(w: Float): Spinner {
+    layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, w)
+    return this
+}
+
+/** Secondary button — dark fill. Added to actionButtons (enabled on connect). */
+internal fun MainActivity.btn(label: String, action: () -> Unit): Button {
+    val b = Button(this).apply {
+        text = label; isEnabled = false; textSize = 12f
+        setPadding(dp(4), dp(2), dp(4), dp(2))
+        background = roundRect(Color.parseColor("#21262d"), dp(6))
+        setTextColor(Color.parseColor("#c9d1d9"))
+        setOnClickListener { action() }
+    }
+    actionButtons.add(b); return b
+}
+
+/** Secondary button for a fixed command. */
+internal fun MainActivity.btn(label: String, cmd: String) = btn(label) { send(cmd) }
+
+/** Primary button — accent green fill. Added to actionButtons. */
+internal fun MainActivity.primaryBtn(label: String, action: () -> Unit): Button {
+    val b = Button(this).apply {
+        text = label; isEnabled = false; textSize = 12f
+        setPadding(dp(4), dp(2), dp(4), dp(2))
+        background = roundRect(Color.parseColor("#1a4731"), dp(6))
+        setTextColor(Color.parseColor("#3fb950"))
+        setOnClickListener { action() }
+    }
+    actionButtons.add(b); return b
+}
+
+internal fun MainActivity.freqMhz(): String {
+    val sel = freqSpinner.selectedItem as String
+    return if (sel.startsWith("Custom")) freqCustomField.str()
+           else sel.substringBefore(" ")
+}
+
+internal fun MainActivity.setProtoSpinner(proto: String) {
+    @Suppress("UNCHECKED_CAST")
+    val idx = (protoSpinner.adapter as ArrayAdapter<String>).getPosition(proto.uppercase())
+    if (idx >= 0) protoSpinner.setSelection(idx)
+}
+
+internal fun MainActivity.promptNum(hint: String, onOk: (String) -> Unit) {
+    val input = EditText(this).apply { this.hint = hint; inputType = InputType.TYPE_CLASS_NUMBER }
+    android.app.AlertDialog.Builder(this)
+        .setTitle(hint).setView(input)
+        .setPositiveButton("OK") { _, _ -> val v = input.text.toString().trim(); if (v.isNotEmpty()) onOk(v) }
+        .setNegativeButton("Cancel", null).show()
+}
+
+internal fun EditText.str(): String = text.toString().trim()
