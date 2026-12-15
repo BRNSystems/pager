@@ -2890,6 +2890,38 @@ static void ble_cmd_send(char *args)
 #endif
 }
 
+#if RF_RAW_ENABLE && BLE_ALLOW_RF_RAW
+/* RFPUT upload state: while active, raw incoming BLE lines are appended
+ * to rfput_fp instead of being parsed as commands (see ble_service()).
+ * Mirrors RFGET's SUBFILE START/END framing, in reverse. */
+#define RFPUT_MAX_LINES 4000U
+static FILE *rfput_fp = NULL;
+static char rfput_name[64];
+static unsigned rfput_lines;
+
+static bool rfput_active(void) { return rfput_fp != NULL; }
+
+/* Called from ble_service() for each raw line while an RFPUT is open. */
+static void rfput_feed_line(const char *line)
+{
+    if (!strcmp(line, "PUT END")) {
+        fclose(rfput_fp);
+        rfput_fp = NULL;
+        pager_ble_printf("OK SAVED %s (%u lines)\n", rfput_name, rfput_lines);
+        return;
+    }
+    if (rfput_lines >= RFPUT_MAX_LINES) {
+        fclose(rfput_fp);
+        rfput_fp = NULL;
+        pager_ble_send("ERR PUT TOO LARGE, ABORTED\n");
+        return;
+    }
+    fputs(line, rfput_fp);
+    fputc('\n', rfput_fp);
+    rfput_lines++;
+}
+#endif /* RF_RAW_ENABLE && BLE_ALLOW_RF_RAW */
+
 static void ble_handle_command(char *line)
 {
     while (*line == ' ')
@@ -2923,6 +2955,7 @@ static void ble_handle_command(char *line)
                        "SCRIPT RUN <name> | LIST | STOP | STATUS  -- .scr files in SPIFFS\n"
                        "RFBUF [CLEAR|FREQ <MHz>|ADD w,...] | RFSUB\n"
                        "RFLS | RFSAVE [name] | RFSAVEB [name] | RFLOAD <name> | RFRM <name> | RFGET <name>\n"
+                       "RFPUT <name>  -- upload/create/edit a file: send lines, end with \"PUT END\"\n"
                        "RFSCAN [start_MHz] [stop_MHz] [step_kHz]\n"
 #if RF_PRINCETON_ENABLE
                        "RFDECODE | RFCODESEND <proto> <hex> [T us] [rpts] [MHz] [secs]\n"
@@ -4118,6 +4151,24 @@ static void ble_handle_command(char *line)
         fclose(f);
         pager_ble_send("SUBFILE END\n");
 
+    } else if (!strcmp(line, "RFPUT")) {
+        /* Upload/create/edit a text file (script or otherwise) in SPIFFS.
+         * RFPUT <name>  -- device replies "PUT START <name>", then every
+         * following line is appended verbatim until a line that reads
+         * exactly "PUT END" closes and saves the file. Overwrites any
+         * existing file of the same name (so this also edits one: GET,
+         * change, PUT back). */
+        if (rfput_active()) { pager_ble_send("ERR PUT ALREADY IN PROGRESS\n"); return; }
+        if (!args || !*args) { pager_ble_send("ERR USAGE: RFPUT <name>\n"); return; }
+        char fname[64];
+        snprintf(fname, sizeof(fname), "/spiffs/%.55s", args);
+        FILE *f = fopen(fname, "w");
+        if (!f) { pager_ble_printf("ERR OPEN FAILED %s\n", args); return; }
+        rfput_fp = f;
+        rfput_lines = 0;
+        strlcpy(rfput_name, args, sizeof(rfput_name));
+        pager_ble_printf("PUT START %s\n", args);
+
     } else if (!strcmp(line, "RFSCAN")) {
         /* Sweep a frequency range measuring RSSI at each step.
          * RFSCAN [start_MHz] [stop_MHz] [step_kHz]
@@ -4631,8 +4682,12 @@ static void ble_service(void)
     while (pager_ble_next_command(line, sizeof(line))) {
         char *save = NULL;
         for (char *part = strtok_r(line, "\r\n", &save); part;
-             part = strtok_r(NULL, "\r\n", &save))
+             part = strtok_r(NULL, "\r\n", &save)) {
+#if RF_RAW_ENABLE && BLE_ALLOW_RF_RAW
+            if (rfput_active()) { rfput_feed_line(part); continue; }
+#endif
             ble_handle_command(part);
+        }
     }
 }
 

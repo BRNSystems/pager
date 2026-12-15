@@ -2,6 +2,13 @@
 
 An experimental ESP-IDF 6.0 pager tool for 1200-baud POCSAG using an ESP32-H2, CC1101, and 128x64 SPI SSD1306 OLED. The CC1101 is configured for a 26 MHz crystal and 435 MHz by default. Reception is decoded from its asynchronous GDO0 output. A preset-driven test transmitter is available from the UI.
 
+For deeper reference docs beyond this overview, see `docs/`:
+- [`docs/ARCHITECTURE.md`](docs/ARCHITECTURE.md) — firmware module map and data flow.
+- [`docs/BLE_PROTOCOL.md`](docs/BLE_PROTOCOL.md) — full BLE command reference.
+- [`docs/SCRIPTING.md`](docs/SCRIPTING.md) — `.scr` script language reference.
+- [`docs/COMPANION_APPS.md`](docs/COMPANION_APPS.md) — web and Android companion app structure.
+- [`docs/TOOLS.md`](docs/TOOLS.md) — `tools/rfcat_serial_shim.py`.
+
 ## Hardware Pins
 
 All button inputs are active-low and use the ESP32-H2 internal pull-ups. Connect external pushbuttons between their GPIO and GND. BOOT remains available as a complete single-button fallback: the entire menu, including every RF tool (logger, scan, replay, saved-log browsing, clear), is reachable with just a tap/hold on BOOT — works equally well wired to a single magnetic reed switch instead of a pushbutton.
@@ -211,6 +218,8 @@ BLE is **off at first boot** (`BLE_DEFAULT_ENABLE 0`). Turn it on from the menu 
 | `RFPKTTX <hex>` / `RFPKTRX [timeout_ms]` | Send/receive one packet through that engine |
 | `RFBRUTE START <proto> <bits> [start] [end] [T us] [delay_ms] [MHz] \| DEBRUIJN <proto> <bits> [T us] [MHz] \| STOP \| STATUS` | Fixed-code keyspace bruteforce (`main/pager_brute.c`); `DEBRUIJN` is the one-shot, far-fewer-transmissions mode |
 | `RFCAT ON\|OFF\|STATUS` | rfcat-compatible bridge over the USB console link (`main/pager_rfcat.c`) |
+| `RFLS` / `RFSAVE [name]` / `RFSAVEB [name]` / `RFLOAD <name>` / `RFRM <name>` / `RFGET <name>` | List / save-as-`.sub` / save-as-`.ook` / load / delete / download a SPIFFS file |
+| `RFPUT <name>` | Upload, create, or edit a text file (script or otherwise): send lines, end with a line that's exactly `PUT END`. Both companion apps use this (together with `RFGET`) for their file/script editors — download, change, upload back under the same name. See `docs/BLE_PROTOCOL.md`. |
 | `BUZZER TEST \| BEEP <freq_hz> [ms] \| OFF` | Piezo buzzer on GPIO22 (`main/pager_buzzer.c`) |
 | `RFTESTSIG <CW\|CHIRP\|NOISE> <secs> CONFIRM [MHz]` | SDR test waveforms — not for jamming, see below |
 
