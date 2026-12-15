@@ -73,6 +73,7 @@ private val RULES: List<Rule> = listOf(
         "${it.groupValues[5]} bits · ×${it.groupValues[4]}" },
     rule("""^AUTO-SAVED (\S+) \((\d+) pulses\)""") { "✓ Auto-saved ${it.groupValues[1]} (${it.groupValues[2]} pulses)" },
     rule("""^AUTO(?:-SAVED)? (\S+) ([0-9A-Fa-f]+)""") { "✓ Auto-decoded ${it.groupValues[1]} ${it.groupValues[2]}" },
+    rule("""^TRIMMED (\d+) -> (\d+) PULSES""") { "✓ Noise removed: ${it.groupValues[1]} → ${it.groupValues[2]} pulses" },
     rule("""^ROLLING CODE SUSPECTED \((.*)\)""") { "⚠ Rolling code suspected: ${it.groupValues[1]}" },
     rule("""^CAPTURE LOOKS LIKE: (.*)$""") { "• Capture looks like: ${it.groupValues[1]}" },
     rule("""^RFLOOP TRIES=(\d+) CAP=(\d+) MS""") { "… Trying up to ${it.groupValues[1]}× (${it.groupValues[2]} ms each)" },

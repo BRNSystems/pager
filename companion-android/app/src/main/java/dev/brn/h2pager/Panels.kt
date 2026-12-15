@@ -325,7 +325,7 @@ internal fun MainActivity.buildCapturePanel() = panel {
         } wt 1f,
         chip("for"), holdSpin wt 1f
     ))
-    addView(hrow(btn("Decode buf", "RFDECODE") wt 1f, btn("TX help", "RFTX") wt 1f))
+    addView(hrow(btn("Decode buf", "RFDECODE") wt 1f, btn("TX help", "RFCODESEND") wt 1f))
 
     addView(divider())
     addView(sectionLabel("RF Logger"))
