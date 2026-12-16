@@ -2,12 +2,13 @@ package dev.brn.h2pager
 
 import android.Manifest
 import android.annotation.SuppressLint
+import android.content.BroadcastReceiver
+import android.content.Context
+import android.content.Intent
+import android.content.IntentFilter
 import android.content.pm.PackageManager
 import android.graphics.*
 import android.graphics.drawable.GradientDrawable
-import android.location.Location
-import android.location.LocationListener
-import android.location.LocationManager
 import android.os.Build
 import android.os.Bundle
 import android.text.InputType
@@ -47,8 +48,6 @@ class MainActivity : AppCompatActivity() {
     }
 
     // ── BLE state (see BleLink.kt) ────────────────────────────────────────
-    private lateinit var ble: BleLink
-
     // ── SubGHz / hunt state ────────────────────────────────────────────────
     // internal, not private: read/written from Panels.kt and UiDsl.kt
     // extension functions, which (being in separate files) can't see
@@ -115,48 +114,29 @@ class MainActivity : AppCompatActivity() {
     internal val tabPanels  = mutableListOf<View>()
     internal var currentTab = -1
 
-    // OokWaveformView / SpectrumChartView: see Charts.kt.
-
-    // ── GPS wardriving ─────────────────────────────────────────────────────
-    private var lastLoc: Location? = null
-    private val gpsListener = object : LocationListener {
-        override fun onLocationChanged(loc: Location) {
-            lastLoc = loc
-            if (ble.isConnected) sendGps(loc)
-        }
-        @Deprecated("Unused") override fun onStatusChanged(p: String?, s: Int, e: android.os.Bundle?) {}
-    }
-
-    @SuppressLint("MissingPermission")
-    private fun startGps() {
-        val lm = getSystemService(LOCATION_SERVICE) as LocationManager
-        listOf(LocationManager.GPS_PROVIDER, LocationManager.NETWORK_PROVIDER).forEach { prov ->
-            if (lm.isProviderEnabled(prov)) {
-                lm.requestLocationUpdates(prov, 10_000L, 10f, gpsListener)
-                lm.getLastKnownLocation(prov)?.let { if (lastLoc == null) lastLoc = it }
+    private val serviceReceiver = object : BroadcastReceiver() {
+        override fun onReceive(context: Context, intent: Intent) {
+            if (intent.action != CompanionService.EVENT) return
+            when (intent.getStringExtra(CompanionService.EXTRA_KIND)) {
+                "log" -> intent.getStringExtra(CompanionService.EXTRA_TEXT)?.let(::log)
+                "line" -> intent.getStringExtra(CompanionService.EXTRA_TEXT)?.let(::handleLine)
+                "connected" -> setConnected(intent.getBooleanExtra(CompanionService.EXTRA_CONNECTED, false))
             }
         }
     }
 
-    private fun stopGps() {
-        val lm = getSystemService(LOCATION_SERVICE) as LocationManager
-        lm.removeUpdates(gpsListener)
-    }
-
-    private fun sendGps(loc: Location) {
-        val epoch = System.currentTimeMillis() / 1000L
-        ble.send("GPS ${loc.latitude} ${loc.longitude} $epoch")
-    }
+    // OokWaveformView / SpectrumChartView: see Charts.kt.
 
     // ── Permission launcher ────────────────────────────────────────────────
     private val permLauncher =
         registerForActivityResult(ActivityResultContracts.RequestMultiplePermissions()) { g ->
-            if (g.values.all { it }) ble.startScan() else log("BT permissions denied.")
+            if (g.values.all { it }) ensureGpsPermissions()
+            else log("Bluetooth permissions denied.")
         }
 
     private val gpsPermLauncher =
         registerForActivityResult(ActivityResultContracts.RequestMultiplePermissions()) { g ->
-            if (g.values.any { it }) startGps()
+            if (g.values.any { it }) CompanionService.start(this)
         }
 
     // ======================================================================
@@ -166,11 +146,6 @@ class MainActivity : AppCompatActivity() {
     @SuppressLint("SetTextI18n")
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
-
-        ble = BleLink(
-            this, SERVICE_UUID, RX_UUID, TX_UUID, CCCD_UUID,
-            onLog = ::log, onConnected = ::setConnected, onLine = ::handleLine,
-        )
 
         val root = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
@@ -690,7 +665,6 @@ class MainActivity : AppCompatActivity() {
         autoHandler.removeCallbacksAndMessages(null)
         if (on) {
             autoRead()
-            lastLoc?.let { autoHandler.postDelayed({ sendGps(it) }, 2000L) }
         }
     }
 
@@ -728,19 +702,21 @@ class MainActivity : AppCompatActivity() {
         } else needed += Manifest.permission.ACCESS_FINE_LOCATION
         val missing = needed.filter { ContextCompat.checkSelfPermission(this, it) != PackageManager.PERMISSION_GRANTED }
         if (missing.isNotEmpty()) permLauncher.launch(missing.toTypedArray())
-        ensureGpsPermissions()
+        else ensureGpsPermissions()
     }
 
     private fun ensureGpsPermissions() {
         val gpsPerms = listOf(Manifest.permission.ACCESS_FINE_LOCATION, Manifest.permission.ACCESS_COARSE_LOCATION)
         val missing = gpsPerms.filter { ContextCompat.checkSelfPermission(this, it) != PackageManager.PERMISSION_GRANTED }
-        if (missing.isEmpty()) startGps()
+        if (missing.isEmpty()) CompanionService.start(this)
         else gpsPermLauncher.launch(missing.toTypedArray())
     }
 
     private fun onConnectClicked() {
-        if (ble.isConnected) { ble.disconnect(); return }
-        ensurePermissions(); ble.startScan()
+        if (connectBtn.text == "Disconnect") {
+            CompanionService.stop(this)
+            setConnected(false)
+        } else ensurePermissions()
     }
 
     // Thin facade: every button/panel in this app calls send(cmd) the same
@@ -753,23 +729,25 @@ class MainActivity : AppCompatActivity() {
             replyBoxes[t]?.takeIf { it.label.isShown }
         }?.also { b -> b.lines.clear(); runOnUiThread { renderReply(b) } }
         if (!cmd.startsWith("RICS")) collectingRics = false
-        ble.send(cmd)
-    }
-
-    override fun onResume() {
-        super.onResume()
-        val gpsPerms = listOf(Manifest.permission.ACCESS_FINE_LOCATION, Manifest.permission.ACCESS_COARSE_LOCATION)
-        if (gpsPerms.any { ContextCompat.checkSelfPermission(this, it) == PackageManager.PERMISSION_GRANTED })
-            startGps()
-    }
-
-    override fun onPause() {
-        super.onPause()
-        stopGps()
+        CompanionService.send(this, cmd)
     }
 
     override fun onDestroy() {
         super.onDestroy()
-        ble.destroy()
+    }
+
+    override fun onStart() {
+        super.onStart()
+        androidx.core.content.ContextCompat.registerReceiver(
+            this, serviceReceiver, IntentFilter(CompanionService.EVENT),
+            androidx.core.content.ContextCompat.RECEIVER_NOT_EXPORTED
+        )
+        if (CompanionService.isConnected(this) && connectBtn.text != "Disconnect") setConnected(true)
+        CompanionService.recentLines(this).takeLast(200).forEach(::handleLine)
+    }
+
+    override fun onStop() {
+        unregisterReceiver(serviceReceiver)
+        super.onStop()
     }
 }

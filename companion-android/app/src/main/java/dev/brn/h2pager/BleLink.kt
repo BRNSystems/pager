@@ -19,8 +19,7 @@ import android.os.Build
 import android.os.Handler
 import android.os.Looper
 import android.os.ParcelUuid
-import androidx.appcompat.app.AppCompatActivity
-import androidx.core.app.ActivityCompat
+import androidx.core.content.ContextCompat
 import android.Manifest
 import android.content.pm.PackageManager
 import java.util.UUID
@@ -36,7 +35,7 @@ import java.util.UUID
  * dependency beyond the Activity instance GATT APIs require.
  */
 class BleLink(
-    private val activity: AppCompatActivity,
+    private val context: Context,
     private val serviceUuid: UUID,
     private val rxUuid: UUID,
     private val txUuid: UUID,
@@ -55,18 +54,20 @@ class BleLink(
     private var rxBuffer = StringBuilder()
     private var pendingWrites = ArrayDeque<ByteArray>()
     private var writeInFlight = false
+    private var stopped = true
 
     val isConnected: Boolean get() = gatt != null
 
     fun hasConnectPermission() = Build.VERSION.SDK_INT < Build.VERSION_CODES.S ||
-        ActivityCompat.checkSelfPermission(activity, Manifest.permission.BLUETOOTH_CONNECT) == PackageManager.PERMISSION_GRANTED
+        ContextCompat.checkSelfPermission(context, Manifest.permission.BLUETOOTH_CONNECT) == PackageManager.PERMISSION_GRANTED
 
     @SuppressLint("MissingPermission")
     fun disconnect() { gatt?.disconnect() }
 
     @SuppressLint("MissingPermission")
     fun startScan() {
-        val mgr = activity.getSystemService(Context.BLUETOOTH_SERVICE) as BluetoothManager
+        stopped = false
+        val mgr = context.getSystemService(Context.BLUETOOTH_SERVICE) as BluetoothManager
         val adapter = mgr.adapter ?: run { onLog("No BT adapter"); return }
         if (!adapter.isEnabled) { onLog("BT is off"); return }
         if (scanning) return
@@ -80,7 +81,7 @@ class BleLink(
             if (scanning) {
                 stopScan()
                 // Nothing found: keep trying instead of waiting for another button press.
-                if (gatt == null) { onLog("Not found, scanning again…"); mainHandler.postDelayed({ if (gatt == null) startScan() }, 800) }
+                if (gatt == null) { onLog("Not found, scanning again…"); mainHandler.postDelayed({ if (!stopped && gatt == null) startScan() }, 800) }
             }
         }, 8_000)
     }
@@ -101,8 +102,9 @@ class BleLink(
     }
 
     @SuppressLint("MissingPermission")
+    @Suppress("NewApi")
     private fun connectTo(device: BluetoothDevice) {
-        gatt = device.connectGatt(activity, false, gattCallback, BluetoothDevice.TRANSPORT_LE)
+        gatt = device.connectGatt(context, false, gattCallback, BluetoothDevice.TRANSPORT_LE)
     }
 
     private var discoveryStarted = false
@@ -153,7 +155,7 @@ class BleLink(
                     if (status == 133) fails133++ else if (status == 0) fails133 = 0
                     val wait = if (status == 133) minOf(1500L + fails133 * 1500L, 9000L) else 1500L
                     if (fails133 >= 3) onLog("Repeated 133: toggle the phone's Bluetooth off/on if this continues.")
-                    mainHandler.postDelayed({ if (gatt == null) startScan() }, wait)
+                    mainHandler.postDelayed({ if (!stopped && gatt == null) startScan() }, wait)
                 }
             }
         }
@@ -186,7 +188,9 @@ class BleLink(
                 mainHandler.postDelayed({ if (g === gatt) enableNotifications(g) }, 900L)
             } else {
                 onLog("Could not enable notifications (status $status). Disconnecting; will retry.")
-                g.disconnect()
+                @SuppressLint("MissingPermission")
+                fun disconnect() = g.disconnect()
+                disconnect()
             }
         }
 
@@ -262,6 +266,10 @@ class BleLink(
 
     @SuppressLint("MissingPermission")
     fun destroy() {
+        stopped = true
+        mainHandler.removeCallbacksAndMessages(null)
+        stopScan()
         if (hasConnectPermission()) { gatt?.disconnect(); gatt?.close() }
+        gatt = null
     }
 }
