@@ -122,10 +122,37 @@ private val RULES: List<Rule> = listOf(
     // ── logger ────────────────────────────────────────────────────────
     rule("""^OK LOGGER (ON|OFF)$""") { "✓ Logger ${it.groupValues[1]}" },
     rule("""^LOGGER (ON|OFF), (\d+) STORED""") { "• Logger ${it.groupValues[1]}, ${it.groupValues[2]} stored" },
-    rule("""^LOG#(\d+) (\S+) ([0-9A-Fa-f]+) T=(\d+) ([\d.]+)MHZ COUNT=(\d+)""") {
+    rule("""^LOG#(\d+) (\S+) ([0-9A-Fa-f]+) T=(\d+) ([\d.]+)MHZ COUNT=(\d+)(.*)?$""") {
         fillCode(it.groupValues[2], it.groupValues[3], it.groupValues[4])
+        val extra = it.groupValues[7].let { x ->
+            buildString {
+                val gpsM = Regex("""GPS=([-\d.]+),([-\d.]+)""").find(x)
+                if (gpsM != null) append(" · %.4f,%.4f".format(gpsM.groupValues[1].toDoubleOrNull() ?: 0.0, gpsM.groupValues[2].toDoubleOrNull() ?: 0.0))
+            }
+        }
         "#${it.groupValues[1]}  ${it.groupValues[2]} ${it.groupValues[3]} · T ${it.groupValues[4]} µs · " +
-        "${it.groupValues[5]} MHz · seen ${it.groupValues[6]}×" },
+        "${it.groupValues[5]} MHz · seen ${it.groupValues[6]}×$extra" },
+    rule("""^RFLOG (NEW|UPD) (\S+) CODE=([0-9A-Fa-f]+) FREQ=(\d+)(.*)$""") {
+        val op = if (it.groupValues[1] == "NEW") "New" else "Updated"
+        val gpsM = Regex("""GPS=([-\d.]+),([-\d.]+)""").find(it.groupValues[5])
+        val gps = if (gpsM != null) " @ %.4f,%.4f".format(gpsM.groupValues[1].toDoubleOrNull() ?: 0.0, gpsM.groupValues[2].toDoubleOrNull() ?: 0.0) else ""
+        "$op ${it.groupValues[2]} ${it.groupValues[3]} · ${hzToMhz(it.groupValues[4])} MHz$gps" },
+    rule("""^RFHUNT NEW (\S+) ([0-9A-Fa-f]+) T=(\d+) HITS=(\d+)(.*)$""") {
+        fillCode(it.groupValues[1], it.groupValues[2], it.groupValues[3])
+        val gpsM = Regex("""GPS=([-\d.]+),([-\d.]+)""").find(it.groupValues[5])
+        val gps = if (gpsM != null) " @ %.4f,%.4f".format(gpsM.groupValues[1].toDoubleOrNull() ?: 0.0, gpsM.groupValues[2].toDoubleOrNull() ?: 0.0) else ""
+        "Hunt: ${it.groupValues[1]} ${it.groupValues[2]} · T ${it.groupValues[3]} µs · ×${it.groupValues[4]}$gps" },
+    rule("""^RXGPS RIC=(\d+) FREQ=(\d+) RSSI=(-?\d+) LAT=([-\d.]+) LON=([-\d.]+) TIME=(\d+)""") {
+        "• Page RIC ${it.groupValues[1]} @ %.4f,%.4f RSSI ${it.groupValues[3]} dBm".format(
+            it.groupValues[4].toDoubleOrNull() ?: 0.0, it.groupValues[5].toDoubleOrNull() ?: 0.0) },
+    rule("""^OK GPS ([-\d.]+) ([-\d.]+)""") { "✓ GPS %.5f, %.5f".format(it.groupValues[1].toDoubleOrNull() ?: 0.0, it.groupValues[2].toDoubleOrNull() ?: 0.0) },
+    rule("""^GPS ([-\d.]+) ([-\d.]+) TIME=(\d+)$""") { "• GPS %.5f, %.5f".format(it.groupValues[1].toDoubleOrNull() ?: 0.0, it.groupValues[2].toDoubleOrNull() ?: 0.0) },
+    rule("""^GPS NONE TIME=(\d+)$""") { "• GPS not set" },
+    rule("""^REMOTE (\w+) (\S+) ([0-9A-Fa-f]+) T=(\d+) RPT=(\d+)""") {
+        fillCode(it.groupValues[2], it.groupValues[3], it.groupValues[4])
+        "• ${it.groupValues[1]}: ${it.groupValues[2]} ${it.groupValues[3]} · T ${it.groupValues[4]} µs · ×${it.groupValues[5]}" },
+    rule("""^OK REMOTE (SAVED|ADDED|DELETED) (\S+)""") { "✓ Remote ${it.groupValues[2]} ${it.groupValues[1].lowercase()}" },
+    rule("""^OK DUMP DONE$""") { "✓ Dump complete" },
     rule("""^OK LOG CLEARED$""") { "✓ Log cleared" },
     // ── scan / analyzer / preset ──────────────────────────────────────
     rule("""^SCAN (\d+)-(\d+) step (\d+) Hz""") {

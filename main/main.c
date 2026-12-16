@@ -27,6 +27,7 @@
 #include <strings.h>
 #include <dirent.h>
 #include <sys/stat.h>
+#include <sys/time.h>   /* gettimeofday / settimeofday — ESP32-H2 RTC */
 
 #include "freertos/FreeRTOS.h"
 #include "freertos/task.h"
@@ -394,6 +395,11 @@ typedef struct {
     uint32_t ric;
     unsigned baud;
     unsigned function;
+    int8_t   rssi_dbm;
+    uint8_t  _pad[3];
+    float    lat;
+    float    lon;
+    uint32_t time_s;   /* Unix epoch from phone, 0 = unknown */
     char text[MESSAGE_SIZE];
 } pager_message_t;
 
@@ -477,20 +483,32 @@ static nvs_handle_t history_nvs;
 static bool history_nvs_ready;
 static bool light_sleep_enabled = LIGHT_SLEEP_DEFAULT_ENABLE;
 
+/* GPS state pushed by the phone via the GPS BLE command.
+ * Time is kept by the ESP32-H2 RTC (set once by the phone, then self-sufficient). */
+static bool  wardrive_gps_valid;
+static float wardrive_lat;
+static float wardrive_lon;
+
+/* Returns the current Unix epoch from the ESP32-H2 RTC.
+ * Returns 0 when the clock has never been set (default boot epoch is 0 or small). */
+static uint32_t rtc_now(void)
+{
+    struct timeval tv;
+    gettimeofday(&tv, NULL);
+    /* Accept any time ≥ 2020-01-01 as "set"; otherwise the RTC hasn't been
+     * synchronised yet and we return 0 so callers know the time is unknown. */
+    return (tv.tv_sec >= 1577836800L) ? (uint32_t)tv.tv_sec : 0U;
+}
+
 #define MENU_ITEM_COUNT 10U
 
-#define HISTORY_STORAGE_VERSION 1U
+#define HISTORY_STORAGE_VERSION 2U        /* bumped: struct grew + moved to SPIFFS */
 #define HISTORY_NVS_NAMESPACE "pager"
-#define HISTORY_NVS_KEY "history"
+#define HISTORY_NVS_KEY "history"         /* kept for compat but no longer written */
 #define OWN_RIC_NVS_KEY "own_ric"
 #define SLEEP_NVS_KEY "sleep_en"
-
-typedef struct {
-    uint32_t version;
-    uint32_t count;
-    uint32_t head;
-    pager_message_t entries[HISTORY_COUNT];
-} history_storage_t;
+#define HISTORY_SPIFFS_PATH "/spiffs/history.bin"
+#define PAGER_CSV_PATH      "/spiffs/pager.csv"
 
 static void ui_render(void);
 static void ui_note_activity(void);
@@ -563,23 +581,13 @@ static void ui_toggle_light_sleep(void)
 
 static void history_storage_save(void)
 {
-    if (!history_nvs_ready)
-        return;
-
-    history_storage_t storage = {
-        .version = HISTORY_STORAGE_VERSION,
-        .count = history_count,
-        .head = history_head,
-    };
-    memcpy(storage.entries, history, sizeof(history));
-
-    esp_err_t err = nvs_set_blob(history_nvs, HISTORY_NVS_KEY,
-                                 &storage, sizeof(storage));
-    if (err == ESP_OK)
-        err = nvs_commit(history_nvs);
-    if (err != ESP_OK)
-        ESP_LOGE(TAG, "Could not save message history: %s",
-                 esp_err_to_name(err));
+    FILE *f = fopen(HISTORY_SPIFFS_PATH, "wb");
+    if (!f) return;
+    uint32_t hdr[3] = { HISTORY_STORAGE_VERSION,
+                        (uint32_t)history_count, (uint32_t)history_head };
+    fwrite(hdr, sizeof(uint32_t), 3, f);
+    fwrite(history, sizeof(pager_message_t), HISTORY_COUNT, f);
+    fclose(f);
 }
 
 static void history_storage_init(void)
@@ -632,28 +640,28 @@ static void history_storage_init(void)
     if (nvs_get_u8(history_nvs, SLEEP_NVS_KEY, &saved_sleep) == ESP_OK)
         light_sleep_enabled = saved_sleep != 0U;
 
-    history_storage_t storage;
-    size_t size = sizeof(storage);
-    err = nvs_get_blob(history_nvs, HISTORY_NVS_KEY, &storage, &size);
-    if (err == ESP_ERR_NVS_NOT_FOUND)
-        return;
-    if (err != ESP_OK || size != sizeof(storage) ||
-        storage.version != HISTORY_STORAGE_VERSION ||
-        storage.count > HISTORY_COUNT || storage.head >= HISTORY_COUNT) {
-        ESP_LOGW(TAG, "Saved history is invalid; starting with empty history");
+    /* History is now stored in SPIFFS, not NVS blobs. */
+    FILE *hf = fopen(HISTORY_SPIFFS_PATH, "rb");
+    if (!hf) return;
+    uint32_t hdr[3];
+    if (fread(hdr, sizeof(uint32_t), 3, hf) != 3 ||
+        hdr[0] != HISTORY_STORAGE_VERSION ||
+        hdr[1] > HISTORY_COUNT || hdr[2] >= HISTORY_COUNT) {
+        fclose(hf);
+        ESP_LOGW(TAG, "Saved history invalid or old format; starting fresh");
         return;
     }
-
-    memcpy(history, storage.entries, sizeof(history));
-    history_count = storage.count;
-    history_head = storage.head;
+    history_count = hdr[1];
+    history_head  = hdr[2];
+    fread(history, sizeof(pager_message_t), HISTORY_COUNT, hf);
+    fclose(hf);
     for (unsigned i = 0; i < HISTORY_COUNT; i++)
         history[i].text[MESSAGE_SIZE - 1U] = '\0';
     ESP_LOGI(TAG, "Restored %u saved messages", history_count);
 }
 
 static void history_add(uint32_t ric, unsigned baud, unsigned function,
-                        const char *text)
+                        const char *text, int8_t rssi_dbm)
 {
     if (!text || !text[0])
         return;
@@ -661,9 +669,13 @@ static void history_add(uint32_t ric, unsigned baud, unsigned function,
         return;
 
     pager_message_t *m = &history[history_head];
-    m->ric = ric;
-    m->baud = baud;
+    m->ric      = ric;
+    m->baud     = baud;
     m->function = function;
+    m->rssi_dbm = rssi_dbm;
+    m->lat      = wardrive_gps_valid ? wardrive_lat : 0.0f;
+    m->lon      = wardrive_gps_valid ? wardrive_lon : 0.0f;
+    m->time_s   = rtc_now();
     strlcpy(m->text, text, sizeof(m->text));
 
     history_head = (history_head + 1) % HISTORY_COUNT;
@@ -672,12 +684,34 @@ static void history_add(uint32_t ric, unsigned baud, unsigned function,
 
     history_cursor = 0;
     history_storage_save();
+
+    /* Append to unlimited SPIFFS CSV for wardrive log. */
+    uint32_t now = rtc_now();
+    FILE *cf = fopen(PAGER_CSV_PATH, "a");
+    if (cf) {
+        if (wardrive_gps_valid)
+            fprintf(cf, "%lu,%lu,%d,%u,%u,%.6f,%.6f,%lu,%s\n",
+                    (unsigned long)ric, (unsigned long)radio_frequency_hz,
+                    rssi_dbm, baud, function,
+                    wardrive_lat, wardrive_lon, (unsigned long)now, text);
+        else
+            fprintf(cf, "%lu,%lu,%d,%u,%u,,,,%lu,%s\n",
+                    (unsigned long)ric, (unsigned long)radio_frequency_hz,
+                    rssi_dbm, baud, function, (unsigned long)now, text);
+        fclose(cf);
+    }
+
 #if BLE_NOTIFY_RX
-    if (BLE_NOTIFY_ALL_RICS || ric == my_ric)
+    if (BLE_NOTIFY_ALL_RICS || ric == my_ric) {
         pager_ble_printf("RX %lu F%u %s\n", (unsigned long)ric, function, text);
+        if (wardrive_gps_valid || now)
+            pager_ble_printf("RXGPS RIC=%lu FREQ=%lu RSSI=%d LAT=%.6f LON=%.6f TIME=%lu\n",
+                             (unsigned long)ric, (unsigned long)radio_frequency_hz,
+                             rssi_dbm, wardrive_lat, wardrive_lon, (unsigned long)now);
+    }
 #endif
-    ESP_LOGI(TAG, "PAGER RIC=%lu function=%u baud=%u: %s",
-             (unsigned long)ric, function, baud, text);
+    ESP_LOGI(TAG, "PAGER RIC=%lu function=%u baud=%u RSSI=%d: %s",
+             (unsigned long)ric, function, baud, rssi_dbm, text);
     if (oled_is_on) {
         ui_note_activity();
         ui_render();
@@ -1535,7 +1569,12 @@ static void message_finish(void)
 {
     if (message_active && message_len) {
         message[message_len] = '\0';
-        history_add(current_ric, (unsigned)current_baud, current_function, message);
+        uint8_t raw_rssi = cc_read_status(0x34);
+        int8_t rssi_dbm = (int8_t)(
+            (raw_rssi >= 128 ? (int)raw_rssi - 256 : (int)raw_rssi) / 2
+            - RSSI_OFFSET_DBM);
+        history_add(current_ric, (unsigned)current_baud, current_function,
+                    message, rssi_dbm);
         oled_draw_history();
     }
 
@@ -2071,6 +2110,10 @@ static bool parse_u32(const char *text, uint32_t max, uint32_t *out);
 static uint16_t rf_raw_widths[RF_RAW_MAX_SAMPLES];
 static size_t rf_raw_count;
 static uint32_t rf_raw_freq_hz;
+#if RF_PRINCETON_ENABLE
+static pager_rfcode_match_t rf_last_decoded_match; /* saved by any decode path */
+static bool                 rf_last_decoded_valid;
+#endif
 
 /* Pause the POCSAG sampler around any raw-RF call: it drives the same GDO0
  * line and would otherwise decode garbage mid-capture/replay. */
@@ -2132,6 +2175,8 @@ static bool rf_raw_report_decode(void)
         pager_ble_printf("%s %06lX T=%lu REPEATS=%u BITS=%u\n", m.name,
                          (unsigned long)m.code, (unsigned long)m.pulse_us,
                          m.repeats, m.bits);
+        rf_last_decoded_match = m;
+        rf_last_decoded_valid = true;
         any = true;
         /* A raw capture also holds receiver noise before and after the
          * remote's burst; replaying it re-transmits that noise. Keep only the
@@ -2295,27 +2340,20 @@ static bool parse_hex_u32(const char *text, uint32_t max, uint32_t *out)
 /* ------------------------- RF remote logger (flash) --------------------- */
 #if RF_LOG_ENABLE
 typedef struct {
-    char protocol[PAGER_RFCODE_NAME_LEN];
+    char     protocol[PAGER_RFCODE_NAME_LEN];
     uint32_t code;
     uint32_t pulse_us;
     uint32_t freq_hz;
-    uint32_t seq;   /* sequence number as of the most recent sighting */
-    uint32_t count; /* times this exact protocol+code has been seen; a real
-                     * remote pressed again later bumps this, so a one-off
-                     * decode noise can be told apart (stays at 1) from the
-                     * genuine codes RFLOGREAD is meant to surface. */
+    uint32_t seq;      /* sequence number as of the most recent sighting */
+    uint32_t count;    /* times seen; >1 = real remote, 1 = possible noise */
+    float    lat;      /* GPS lat at first sighting (0 if unknown) */
+    float    lon;
+    uint32_t time_s;   /* epoch at first sighting (0 if RTC not set) */
 } rf_log_entry_t;
 
-#define RF_LOG_STORAGE_VERSION 2U
-#define RF_LOG_NVS_KEY "rf_log"
-
-typedef struct {
-    uint32_t version;
-    uint32_t count;
-    uint32_t head;
-    uint32_t next_seq;
-    rf_log_entry_t entries[RF_LOG_COUNT];
-} rf_log_storage_t;
+#define RF_LOG_STORAGE_VERSION 3U         /* bumped: struct grew + moved to SPIFFS */
+#define RF_LOG_SPIFFS_PATH  "/spiffs/rflog.bin"
+#define RF_LOG_CSV_PATH     "/spiffs/rflog.csv"
 
 static rf_log_entry_t rf_log[RF_LOG_COUNT];
 static unsigned rf_log_count, rf_log_head;
@@ -2326,35 +2364,31 @@ static TickType_t rf_log_last_seen;
 
 static void rf_log_save(void)
 {
-    if (!history_nvs_ready)
-        return;
-    rf_log_storage_t storage = {
-        .version = RF_LOG_STORAGE_VERSION,
-        .count = rf_log_count,
-        .head = rf_log_head,
-        .next_seq = rf_log_next_seq,
-    };
-    memcpy(storage.entries, rf_log, sizeof(rf_log));
-    esp_err_t err = nvs_set_blob(history_nvs, RF_LOG_NVS_KEY, &storage, sizeof(storage));
-    if (err == ESP_OK)
-        err = nvs_commit(history_nvs);
-    if (err != ESP_OK)
-        ESP_LOGE(TAG, "Could not save RF log: %s", esp_err_to_name(err));
+    FILE *f = fopen(RF_LOG_SPIFFS_PATH, "wb");
+    if (!f) return;
+    uint32_t hdr[4] = { RF_LOG_STORAGE_VERSION,
+                        (uint32_t)rf_log_count, (uint32_t)rf_log_head,
+                        rf_log_next_seq };
+    fwrite(hdr, sizeof(uint32_t), 4, f);
+    fwrite(rf_log, sizeof(rf_log_entry_t), RF_LOG_COUNT, f);
+    fclose(f);
 }
 
 static void rf_log_load(void)
 {
-    rf_log_storage_t storage;
-    size_t size = sizeof(storage);
-    if (!history_nvs_ready ||
-        nvs_get_blob(history_nvs, RF_LOG_NVS_KEY, &storage, &size) != ESP_OK ||
-        size != sizeof(storage) || storage.version != RF_LOG_STORAGE_VERSION ||
-        storage.count > RF_LOG_COUNT || storage.head >= RF_LOG_COUNT)
-        return;
-    memcpy(rf_log, storage.entries, sizeof(rf_log));
-    rf_log_count = storage.count;
-    rf_log_head = storage.head;
-    rf_log_next_seq = storage.next_seq ? storage.next_seq : 1U;
+    FILE *f = fopen(RF_LOG_SPIFFS_PATH, "rb");
+    if (!f) return;
+    uint32_t hdr[4];
+    if (fread(hdr, sizeof(uint32_t), 4, f) != 4 ||
+        hdr[0] != RF_LOG_STORAGE_VERSION ||
+        hdr[1] > RF_LOG_COUNT || hdr[2] >= RF_LOG_COUNT) {
+        fclose(f); return;
+    }
+    rf_log_count    = hdr[1];
+    rf_log_head     = hdr[2];
+    rf_log_next_seq = hdr[3] ? hdr[3] : 1U;
+    fread(rf_log, sizeof(rf_log_entry_t), RF_LOG_COUNT, f);
+    fclose(f);
     for (unsigned i = 0; i < RF_LOG_COUNT; i++)
         rf_log[i].protocol[PAGER_RFCODE_NAME_LEN - 1U] = '\0';
 }
@@ -2389,17 +2423,45 @@ static void rf_log_add(const char *protocol, uint32_t code, uint32_t pulse_us,
     if (!e) {
         e = &rf_log[rf_log_head];
         strlcpy(e->protocol, protocol, sizeof(e->protocol));
-        e->count = 0;
+        e->count   = 0;
+        e->lat     = wardrive_gps_valid ? wardrive_lat : 0.0f;
+        e->lon     = wardrive_gps_valid ? wardrive_lon : 0.0f;
+        e->time_s  = rtc_now();
         rf_log_head = (rf_log_head + 1U) % RF_LOG_COUNT;
         if (rf_log_count < RF_LOG_COUNT)
             rf_log_count++;
     }
-    e->code = code;
+    e->code     = code;
     e->pulse_us = pulse_us;
-    e->freq_hz = freq_hz;
-    e->seq = rf_log_next_seq++;
+    e->freq_hz  = freq_hz;
+    e->seq      = rf_log_next_seq++;
     e->count++;
     rf_log_save();
+
+    /* Push new sighting over BLE immediately (phone gets it in real time). */
+    uint32_t now = e->time_s ? e->time_s : rtc_now();
+    if (is_new) {
+        char gps[64] = "";
+        if (wardrive_gps_valid)
+            snprintf(gps, sizeof(gps), " LAT=%.6f LON=%.6f", e->lat, e->lon);
+        char ts[24] = "";
+        if (now) snprintf(ts, sizeof(ts), " TIME=%lu", (unsigned long)now);
+        pager_ble_printf("RFLOG NEW %s CODE=%06lX FREQ=%lu%s%s\n",
+                         protocol, (unsigned long)code, (unsigned long)freq_hz,
+                         gps, ts);
+
+        /* Append to unlimited SPIFFS CSV. */
+        FILE *cf = fopen(RF_LOG_CSV_PATH, "a");
+        if (cf) {
+            fprintf(cf, "%s,%06lX,%lu,%lu,%.6f,%.6f,%lu\n",
+                    protocol, (unsigned long)code, (unsigned long)pulse_us,
+                    (unsigned long)freq_hz, e->lat, e->lon, (unsigned long)now);
+            fclose(cf);
+        }
+    } else {
+        pager_ble_printf("RFLOG UPD %s CODE=%06lX COUNT=%lu\n",
+                         protocol, (unsigned long)code, (unsigned long)e->count);
+    }
     ESP_LOGI(TAG, "RF log: %s %06lX T=%luus %lu.%03luMHz count=%lu%s", protocol,
              (unsigned long)code, (unsigned long)pulse_us,
              (unsigned long)(freq_hz / 1000000UL),
@@ -2421,6 +2483,8 @@ static void rf_log_poll(void)
     pager_rfcode_match_t m;
     if (!pager_rfcode_decode(rf_raw_widths, count, &m))
         return;
+    rf_last_decoded_match = m;
+    rf_last_decoded_valid = true;
     TickType_t now = xTaskGetTickCount();
     if (!strcmp(m.name, rf_log_last_protocol) && m.code == rf_log_last_code &&
         now - rf_log_last_seen < pdMS_TO_TICKS(RF_LOG_DEBOUNCE_MS))
@@ -2455,6 +2519,9 @@ typedef struct {
     uint32_t pulse_us;
     uint32_t hits;
     uint32_t freq_hz;
+    float    lat;      /* GPS at first sighting */
+    float    lon;
+    uint32_t time_s;   /* epoch at first sighting */
 } rfhunt_entry_t;
 
 static rfhunt_entry_t  rf_hunt_table[RFHUNT_MAX_CODES];
@@ -2463,6 +2530,36 @@ static uint32_t        rf_hunt_min_hits;
 static uint32_t        rf_hunt_cap_ms;
 static TickType_t      rf_hunt_end_tick;
 /* rf_hunt_active declared at top-of-file */
+
+#define RF_HUNT_STORAGE_VERSION 1U
+#define RF_HUNT_SPIFFS_PATH  "/spiffs/rfhunt.bin"
+#define RF_HUNT_CSV_PATH     "/spiffs/rfhunt.csv"
+
+static void rf_hunt_save(void)
+{
+    FILE *f = fopen(RF_HUNT_SPIFFS_PATH, "wb");
+    if (!f) return;
+    uint32_t hdr[2] = { RF_HUNT_STORAGE_VERSION, rf_hunt_count };
+    fwrite(hdr, sizeof(uint32_t), 2, f);
+    fwrite(rf_hunt_table, sizeof(rfhunt_entry_t), rf_hunt_count, f);
+    fclose(f);
+}
+
+static void rf_hunt_load(void)
+{
+    FILE *f = fopen(RF_HUNT_SPIFFS_PATH, "rb");
+    if (!f) return;
+    uint32_t hdr[2];
+    if (fread(hdr, sizeof(uint32_t), 2, f) != 2 ||
+        hdr[0] != RF_HUNT_STORAGE_VERSION || hdr[1] > RFHUNT_MAX_CODES)
+        { fclose(f); return; }
+    rf_hunt_count = hdr[1];
+    fread(rf_hunt_table, sizeof(rfhunt_entry_t), rf_hunt_count, f);
+    fclose(f);
+    for (uint32_t i = 0; i < rf_hunt_count; i++)
+        rf_hunt_table[i].proto[PAGER_RFCODE_NAME_LEN - 1U] = '\0';
+    ESP_LOGI(TAG, "Restored %lu RF hunt entries", (unsigned long)rf_hunt_count);
+}
 
 static void rf_hunt_poll(void)
 {
@@ -2498,14 +2595,35 @@ static void rf_hunt_poll(void)
     if (rf_hunt_count >= RFHUNT_MAX_CODES) return; /* table full */
     rfhunt_entry_t *e = &rf_hunt_table[rf_hunt_count++];
     strlcpy(e->proto, m.name, sizeof(e->proto));
-    e->code    = m.code;
+    e->code     = m.code;
     e->pulse_us = m.pulse_us;
-    e->hits    = 1;
-    e->freq_hz = radio_frequency_hz;
+    e->hits     = 1;
+    e->freq_hz  = radio_frequency_hz;
+    e->lat      = wardrive_gps_valid ? wardrive_lat : 0.0f;
+    e->lon      = wardrive_gps_valid ? wardrive_lon : 0.0f;
+    e->time_s   = rtc_now();
+    rf_hunt_save();
+
+    /* Append to unlimited SPIFFS CSV. */
+    FILE *hcf = fopen(RF_HUNT_CSV_PATH, "a");
+    if (hcf) {
+        fprintf(hcf, "%s,%06lX,%lu,%lu,%.6f,%.6f,%lu\n",
+                m.name, (unsigned long)m.code, (unsigned long)m.pulse_us,
+                (unsigned long)e->freq_hz, e->lat, e->lon,
+                (unsigned long)e->time_s);
+        fclose(hcf);
+    }
+
     /* Always report newly-seen codes so the companion can track them */
-    pager_ble_printf("RFHUNT NEW %s CODE=%06lX T=%luus FREQ=%lu\n",
+    char gps[64] = "";
+    if (wardrive_gps_valid)
+        snprintf(gps, sizeof(gps), " LAT=%.6f LON=%.6f", e->lat, e->lon);
+    char ts[24] = "";
+    if (e->time_s) snprintf(ts, sizeof(ts), " TIME=%lu", (unsigned long)e->time_s);
+    pager_ble_printf("RFHUNT NEW %s CODE=%06lX T=%luus FREQ=%lu%s%s\n",
                      m.name, (unsigned long)m.code,
-                     (unsigned long)m.pulse_us, (unsigned long)e->freq_hz);
+                     (unsigned long)m.pulse_us, (unsigned long)e->freq_hz,
+                     gps, ts);
 }
 
 static void rf_hunt_print_results(void)
@@ -2525,6 +2643,66 @@ static void rf_hunt_print_results(void)
 }
 
 #endif /* RF_HUNT_ENABLE && RF_PRINCETON_ENABLE */
+
+/* ===================== Named RF remote presets ("universal remote") ======
+ * Stored in /spiffs/remotes.bin.  Each entry is a named fixed-code preset
+ * that can be transmitted on demand: REMOTE SEND <name>.
+ * REMOTE SAVE <name> saves the last RFCAP/decoded code as a preset.
+ * ======================================================================== */
+#if RF_PRINCETON_ENABLE
+
+typedef struct {
+    char     name[RF_REMOTE_MAX_NAME];
+    char     proto[PAGER_RFCODE_NAME_LEN];
+    uint32_t code;
+    uint32_t pulse_us;
+    uint8_t  repeats;
+    uint8_t  _pad[3];
+} rf_remote_t;
+
+#define RF_REMOTE_STORAGE_VERSION 1U
+#define RF_REMOTE_SPIFFS_PATH "/spiffs/remotes.bin"
+
+static rf_remote_t rf_remotes[RF_REMOTE_PRESETS_MAX];
+static unsigned    rf_remote_count;
+
+static void rf_remote_save(void)
+{
+    FILE *f = fopen(RF_REMOTE_SPIFFS_PATH, "wb");
+    if (!f) return;
+    uint32_t hdr[2] = { RF_REMOTE_STORAGE_VERSION, (uint32_t)rf_remote_count };
+    fwrite(hdr, sizeof(uint32_t), 2, f);
+    fwrite(rf_remotes, sizeof(rf_remote_t), rf_remote_count, f);
+    fclose(f);
+}
+
+static void rf_remote_load(void)
+{
+    FILE *f = fopen(RF_REMOTE_SPIFFS_PATH, "rb");
+    if (!f) return;
+    uint32_t hdr[2];
+    if (fread(hdr, sizeof(uint32_t), 2, f) != 2 ||
+        hdr[0] != RF_REMOTE_STORAGE_VERSION || hdr[1] > RF_REMOTE_PRESETS_MAX)
+        { fclose(f); return; }
+    rf_remote_count = hdr[1];
+    fread(rf_remotes, sizeof(rf_remote_t), rf_remote_count, f);
+    fclose(f);
+    for (unsigned i = 0; i < rf_remote_count; i++) {
+        rf_remotes[i].name[RF_REMOTE_MAX_NAME - 1U]      = '\0';
+        rf_remotes[i].proto[PAGER_RFCODE_NAME_LEN - 1U]  = '\0';
+    }
+    ESP_LOGI(TAG, "Restored %u remote presets", rf_remote_count);
+}
+
+static rf_remote_t *rf_remote_find(const char *name)
+{
+    for (unsigned i = 0; i < rf_remote_count; i++)
+        if (!strcasecmp(rf_remotes[i].name, name))
+            return &rf_remotes[i];
+    return NULL;
+}
+
+#endif /* RF_PRINCETON_ENABLE */
 
 #if RF_BRUTE_ENABLE && RF_PRINCETON_ENABLE
 /* pager_brute.c's send callback: encode one code in the named fixed-code
@@ -3013,10 +3191,15 @@ static void ble_handle_command(char *line)
                        "RFDECODE | RFCODESEND <proto> <hex> [T us] [rpts] [MHz] [secs]\n"
 #endif
 #if RF_LOG_ENABLE && BLE_ALLOW_RF_LOG
-                       "RFLOG ON|OFF|STATUS | RFLOGREAD [n] | RFLOGCLEAR\n"
+                       "RFLOG ON|OFF|STATUS | RFLOGREAD [n] | RFLOGDUMP | RFLOGCLEAR\n"
 #if RF_PRINCETON_ENABLE
                        "RFLOGPLAY [n] [secs]\n"
 #endif
+#endif
+#if RF_PRINCETON_ENABLE
+                       "REMOTE LIST|ADD <n> <proto> <hex> [T=us] [RPT=n]|SEND <n> [secs]|SAVE <n>|DEL <n>|INFO <n>\n"
+                       "GPS <lat> <lon> [epoch_s]  -- sync RTC + set location for sighting log\n"
+                       "PAGELOGDUMP | PAGELOGCLEAR  -- stream/clear POCSAG wardrive CSV\n"
 #endif
 #endif
 #if RF_BRUTE_ENABLE && BLE_ALLOW_RF_BRUTE && RF_PRINCETON_ENABLE
@@ -4001,18 +4184,34 @@ static void ble_handle_command(char *line)
             pager_ble_send("EMPTY\n");
         for (uint32_t age = 0; age < n; age++) {
             rf_log_entry_t *e = rf_log_at_age(age);
-            if (e)
-                pager_ble_printf("LOG#%lu %s %06lX T=%lu %lu.%03luMHZ COUNT=%lu\n",
-                                 (unsigned long)e->seq, e->protocol,
-                                 (unsigned long)e->code, (unsigned long)e->pulse_us,
-                                 (unsigned long)(e->freq_hz / 1000000UL),
-                                 (unsigned long)((e->freq_hz / 1000UL) % 1000UL),
-                                 (unsigned long)e->count);
+            if (!e) continue;
+            char gps[64] = "";
+            if (e->lat != 0.0f || e->lon != 0.0f)
+                snprintf(gps, sizeof(gps), " GPS=%.6f,%.6f", e->lat, e->lon);
+            char ts[24] = "";
+            if (e->time_s)
+                snprintf(ts, sizeof(ts), " TIME=%lu", (unsigned long)e->time_s);
+            pager_ble_printf("LOG#%lu %s %06lX T=%lu %lu.%03luMHZ COUNT=%lu%s%s\n",
+                             (unsigned long)e->seq, e->protocol,
+                             (unsigned long)e->code, (unsigned long)e->pulse_us,
+                             (unsigned long)(e->freq_hz / 1000000UL),
+                             (unsigned long)((e->freq_hz / 1000UL) % 1000UL),
+                             (unsigned long)e->count, gps, ts);
         }
+    } else if (!strcmp(line, "RFLOGDUMP")) {
+        /* Stream the full unlimited SPIFFS CSV log to phone. */
+        FILE *df = fopen(RF_LOG_CSV_PATH, "r");
+        if (!df) { pager_ble_send("EMPTY\n"); return; }
+        char lbuf[128];
+        while (fgets(lbuf, sizeof(lbuf), df))
+            pager_ble_send(lbuf);
+        fclose(df);
+        pager_ble_send("OK DUMP DONE\n");
     } else if (!strcmp(line, "RFLOGCLEAR")) {
         rf_log_count = 0;
         rf_log_head = 0;
         rf_log_save();
+        remove(RF_LOG_CSV_PATH);
         pager_ble_send("OK LOG CLEARED\n");
 #if RF_PRINCETON_ENABLE
     } else if (!strcmp(line, "RFLOGPLAY")) {
@@ -4711,6 +4910,175 @@ static void ble_handle_command(char *line)
             setting_save_u8(SLEEP_NVS_KEY, 0U);
         }
         pager_ble_printf("SLEEP %s\n", light_sleep_enabled ? "ON" : "OFF");
+
+    /* ---- GPS: phone pushes current location + syncs RTC ---- */
+    } else if (!strcmp(line, "GPS")) {
+        if (!args || !*args) {
+            uint32_t now = rtc_now();
+            if (wardrive_gps_valid)
+                pager_ble_printf("GPS %.6f %.6f TIME=%lu\n",
+                                 wardrive_lat, wardrive_lon, (unsigned long)now);
+            else if (now)
+                pager_ble_printf("GPS NONE TIME=%lu\n", (unsigned long)now);
+            else
+                pager_ble_send("GPS NONE\n");
+        } else {
+            /* GPS <lat> <lon> [epoch_s] */
+            float lat, lon; uint32_t epoch = 0;
+            if (sscanf(args, "%f %f %lu", &lat, &lon, (unsigned long *)&epoch) < 2) {
+                pager_ble_send("ERR USAGE: GPS <lat> <lon> [epoch_s]\n");
+            } else {
+                wardrive_lat       = lat;
+                wardrive_lon       = lon;
+                wardrive_gps_valid = true;
+                if (epoch >= 1577836800UL) {
+                    struct timeval tv = { .tv_sec = (time_t)epoch, .tv_usec = 0 };
+                    settimeofday(&tv, NULL);
+                }
+                pager_ble_printf("OK GPS %.6f %.6f TIME=%lu\n",
+                                 lat, lon, (unsigned long)rtc_now());
+            }
+        }
+
+#if RF_PRINCETON_ENABLE
+    /* ---- REMOTE: named universal-remote presets ---- */
+    } else if (!strcmp(line, "REMOTE")) {
+        if (!args || !*args || !strcasecmp(args, "LIST")) {
+            if (!rf_remote_count) { pager_ble_send("EMPTY\n"); }
+            for (unsigned ri = 0; ri < rf_remote_count; ri++)
+                pager_ble_printf("REMOTE %u %s %s %06lX T=%lu RPT=%u\n",
+                                 ri, rf_remotes[ri].name, rf_remotes[ri].proto,
+                                 (unsigned long)rf_remotes[ri].code,
+                                 (unsigned long)rf_remotes[ri].pulse_us,
+                                 rf_remotes[ri].repeats);
+        } else if (!strncasecmp(args, "INFO ", 5)) {
+            const char *rname = args + 5;
+            rf_remote_t *r = rf_remote_find(rname);
+            if (!r) { pager_ble_send("ERR NOT FOUND\n"); }
+            else pager_ble_printf("REMOTE %s %s %06lX T=%lu RPT=%u\n",
+                                  r->name, r->proto, (unsigned long)r->code,
+                                  (unsigned long)r->pulse_us, r->repeats);
+        } else if (!strncasecmp(args, "DEL ", 4)) {
+            const char *rname = args + 4;
+            rf_remote_t *r = rf_remote_find(rname);
+            if (!r) { pager_ble_send("ERR NOT FOUND\n"); }
+            else {
+                unsigned idx = (unsigned)(r - rf_remotes);
+                memmove(rf_remotes + idx, rf_remotes + idx + 1,
+                        (rf_remote_count - idx - 1) * sizeof(rf_remote_t));
+                rf_remote_count--;
+                rf_remote_save();
+                pager_ble_printf("OK REMOTE DELETED %s\n", rname);
+            }
+        } else if (!strncasecmp(args, "SAVE ", 5)) {
+            const char *rname = args + 5;
+            if (!rf_last_decoded_valid) {
+                pager_ble_send("ERR NO DECODED CODE — capture first with RFCAP\n");
+            } else if (rf_remote_count >= RF_REMOTE_PRESETS_MAX) {
+                pager_ble_send("ERR PRESETS FULL\n");
+            } else {
+                rf_remote_t *old = rf_remote_find(rname);
+                rf_remote_t *r = old ? old : &rf_remotes[rf_remote_count];
+                strlcpy(r->name, rname, sizeof(r->name));
+                strlcpy(r->proto, rf_last_decoded_match.name, sizeof(r->proto));
+                r->code     = rf_last_decoded_match.code;
+                r->pulse_us = rf_last_decoded_match.pulse_us;
+                r->repeats  = RF_PRINCETON_DEFAULT_REPEATS;
+                if (!old) rf_remote_count++;
+                rf_remote_save();
+                pager_ble_printf("OK REMOTE SAVED %s %s %06lX\n",
+                                 r->name, r->proto, (unsigned long)r->code);
+            }
+        } else if (!strncasecmp(args, "ADD ", 4)) {
+            /* ADD <name> <proto> <hexcode> [T=<us>] [RPT=<n>] */
+            char abuf[128]; strlcpy(abuf, args + 4, sizeof(abuf));
+            char *aname  = strtok(abuf, " ");
+            char *aproto = strtok(NULL, " ");
+            char *ahex   = strtok(NULL, " ");
+            uint32_t acode;
+            if (!aname || !aproto || !ahex || !parse_hex_u32(ahex, 0xFFFFFFU, &acode)) {
+                pager_ble_send("ERR USAGE: REMOTE ADD <name> <proto> <hexcode> [T=<us>] [RPT=<n>]\n");
+            } else if (rf_remote_count >= RF_REMOTE_PRESETS_MAX) {
+                pager_ble_send("ERR PRESETS FULL\n");
+            } else {
+                uint32_t pulse_us = RF_PRINCETON_DEFAULT_PULSE_US;
+                uint8_t  repeats  = RF_PRINCETON_DEFAULT_REPEATS;
+                char *tok;
+                while ((tok = strtok(NULL, " ")) != NULL) {
+                    uint32_t v;
+                    if (!strncasecmp(tok, "T=", 2) && parse_u32(tok+2, 0xFFFFU, &v))
+                        pulse_us = v;
+                    else if (!strncasecmp(tok, "RPT=", 4) && parse_u32(tok+4, RF_PRINCETON_MAX_REPEATS, &v))
+                        repeats = (uint8_t)v;
+                }
+                rf_remote_t *old = rf_remote_find(aname);
+                rf_remote_t *r = old ? old : &rf_remotes[rf_remote_count];
+                strlcpy(r->name, aname, sizeof(r->name));
+                strlcpy(r->proto, aproto, sizeof(r->proto));
+                r->code     = acode;
+                r->pulse_us = pulse_us;
+                r->repeats  = repeats;
+                if (!old) rf_remote_count++;
+                rf_remote_save();
+                pager_ble_printf("OK REMOTE ADDED %s %s %06lX T=%lu RPT=%u\n",
+                                 r->name, r->proto, (unsigned long)r->code,
+                                 (unsigned long)r->pulse_us, r->repeats);
+            }
+        } else if (!strncasecmp(args, "SEND ", 5)) {
+            /* SEND <name> [secs] */
+            char sbuf[64]; strlcpy(sbuf, args + 5, sizeof(sbuf));
+            char *sname = strtok(sbuf, " ");
+            char *ssecs = strtok(NULL, " ");
+            uint32_t secs = 0;
+            if (ssecs) parse_u32(ssecs, 60U, &secs);
+            rf_remote_t *r = sname ? rf_remote_find(sname) : NULL;
+            if (!r) { pager_ble_send("ERR NOT FOUND\n"); }
+            else if (radio_tool_busy()) { pager_ble_send("ERR RF TOOL BUSY\n"); }
+            else {
+                static uint16_t rw[RF_PRINCETON_MAX_REPEATS * 70U];
+                size_t rcnt = pager_rfcode_encode(r->proto, r->code, r->pulse_us,
+                                                   r->repeats, rw,
+                                                   sizeof(rw)/sizeof(rw[0]));
+                if (!rcnt) { pager_ble_send("ERR ENCODE FAILED\n"); }
+                else {
+                    pager_ble_printf("%s\n", secs ? "SENDING (REPEAT)" : "SENDING");
+                    rf_raw_begin();
+                    unsigned rtimes = 0;
+                    TickType_t rdl = secs
+                        ? xTaskGetTickCount() + pdMS_TO_TICKS(secs * 1000U) : 0;
+                    esp_err_t rerr;
+                    do {
+                        rerr = pager_ook_transmit(cc_dev, PIN_CC1101_GDO0, 0, rw, rcnt);
+                        rtimes++;
+                    } while (secs && rerr == ESP_OK &&
+                             (int32_t)(xTaskGetTickCount() - rdl) < 0);
+                    rf_raw_end();
+                    if (rerr == ESP_OK)
+                        pager_ble_printf("OK SENT %u TIME%s\n", rtimes, rtimes != 1U ? "S" : "");
+                    else
+                        pager_ble_send("ERR SEND FAILED\n");
+                }
+            }
+        } else {
+            pager_ble_send("ERR USAGE: REMOTE LIST|ADD|SEND|SAVE|DEL|INFO\n");
+        }
+
+    /* ---- PAGELOGDUMP / PAGELOGCLEAR: stream/clear the POCSAG wardrive CSV ---- */
+    } else if (!strcmp(line, "PAGELOGDUMP")) {
+        FILE *plf = fopen(PAGER_CSV_PATH, "r");
+        if (!plf) { pager_ble_send("EMPTY\n"); }
+        else {
+            char lbuf[200];
+            while (fgets(lbuf, sizeof(lbuf), plf))
+                pager_ble_send(lbuf);
+            fclose(plf);
+            pager_ble_send("OK DUMP DONE\n");
+        }
+    } else if (!strcmp(line, "PAGELOGCLEAR")) {
+        remove(PAGER_CSV_PATH);
+        pager_ble_send("OK CLEARED\n");
+#endif /* RF_PRINCETON_ENABLE */
+
     } else {
         pager_ble_send("ERR UNKNOWN COMMAND, TRY HELP\n");
     }
@@ -4784,22 +5152,28 @@ void app_main(void)
         int flags = fcntl(fd, F_GETFL, 0);
         fcntl(fd, F_SETFL, flags | O_NONBLOCK);
     }
-    history_storage_init();
-#if RF_RAW_ENABLE && RF_LOG_ENABLE
-    rf_log_load();
-#endif
-
-    /* Mount SPIFFS for persistent RF capture / .sub file storage. */
+    /* Mount SPIFFS first — history, RF log, hunt and remote loads all read from it. */
     esp_vfs_spiffs_conf_t spiffs_conf = {
         .base_path = "/spiffs",
-        .partition_label = NULL, /* uses first spiffs partition */
-        .max_files = 8,
+        .partition_label = NULL,
+        .max_files = 10,
         .format_if_mount_failed = true,
     };
     esp_err_t spiffs_err = esp_vfs_spiffs_register(&spiffs_conf);
     if (spiffs_err != ESP_OK)
         ESP_LOGW(TAG, "SPIFFS mount failed: %s (continuing without it)",
                  esp_err_to_name(spiffs_err));
+
+    history_storage_init();
+#if RF_RAW_ENABLE && RF_LOG_ENABLE
+    rf_log_load();
+#endif
+#if RF_HUNT_ENABLE && RF_PRINCETON_ENABLE
+    rf_hunt_load();
+#endif
+#if RF_PRINCETON_ENABLE
+    rf_remote_load();
+#endif
 
     gpio_config_t gdo_cfg = {
         .pin_bit_mask = 1ULL << PIN_CC1101_GDO0,

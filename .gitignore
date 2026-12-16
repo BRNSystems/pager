@@ -88,3 +88,7 @@ Desktop.ini
 # Android Studio / IntelliJ project metadata
 .idea/
 *.iml
+companion-android/app/debug/output-metadata.json
+companion-android/app/release/output-metadata.json
+companion-android/app/release/baselineProfiles/0/app-release.dm
+companion-android/app/release/baselineProfiles/1/app-release.dm

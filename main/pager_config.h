@@ -43,10 +43,10 @@
 #define CC1101_XTAL_HZ      26000000UL    /* crystal fitted on the CC1101 module */
 #endif
 #ifndef TUNE_MIN_HZ
-#define TUNE_MIN_HZ         433000000UL   /* tuner / BLE FREQ lower bound */
+#define TUNE_MIN_HZ         387000000UL   /* tuner / BLE FREQ lower bound */
 #endif
 #ifndef TUNE_MAX_HZ
-#define TUNE_MAX_HZ         435500000UL   /* tuner / BLE FREQ upper bound */
+#define TUNE_MAX_HZ         464000000UL   /* tuner / BLE FREQ upper bound */
 #endif
 #ifndef TUNE_STEP_HZ
 #define TUNE_STEP_HZ        25000UL
@@ -310,7 +310,7 @@
 #define RF_LOG_ENABLE            1
 #endif
 #ifndef RF_LOG_COUNT
-#define RF_LOG_COUNT             16U
+#define RF_LOG_COUNT             512U     /* in-RAM dedup ring; SPIFFS rflog.csv holds unlimited */
 #endif
 #ifndef RF_LOG_WINDOW_MS
 #define RF_LOG_WINDOW_MS         400U
@@ -319,7 +319,22 @@
 #define RF_LOG_DEBOUNCE_MS       1500U
 #endif
 #ifndef BLE_ALLOW_RF_LOG
-#define BLE_ALLOW_RF_LOG         1        /* allow RFLOG / RFLOGREAD / RFLOGCLEAR */
+#define BLE_ALLOW_RF_LOG         1        /* allow RFLOG / RFLOGREAD / RFLOGCLEAR / RFLOGDUMP */
+#endif
+
+/* -------------------- Named RF remote presets ("universal remote") ---- */
+/*
+ * Saved named fixed-code presets stored in SPIFFS (remotes.bin).
+ * REMOTE ADD <name> <proto> <hex> [T=<us>] [RPT=<n>]
+ * REMOTE SEND <name> [secs]
+ * REMOTE SAVE <name>  (saves last captured/decoded code)
+ * REMOTE DEL <name> | REMOTE LIST | REMOTE INFO <name>
+ */
+#ifndef RF_REMOTE_PRESETS_MAX
+#define RF_REMOTE_PRESETS_MAX   256U
+#endif
+#ifndef RF_REMOTE_MAX_NAME
+#define RF_REMOTE_MAX_NAME      20U
 #endif
 
 /* ---- Long-run noise-filtered remote hunting (in-RAM dedup table) ---- */
@@ -333,7 +348,7 @@
 #define RF_HUNT_ENABLE          1
 #endif
 #ifndef RFHUNT_MAX_CODES
-#define RFHUNT_MAX_CODES        64U   /* unique code slots */
+#define RFHUNT_MAX_CODES        512U  /* unique code slots; hunt results also saved to SPIFFS */
 #endif
 #ifndef RFHUNT_DEFAULT_CAP_MS
 #define RFHUNT_DEFAULT_CAP_MS   400U  /* per-window capture length */
@@ -479,10 +494,10 @@
 #define RF_TESTSIG_ENABLE        1
 #endif
 #ifndef RF_TESTSIG_MAX_S
-#define RF_TESTSIG_MAX_S         5U        /* hard cap per burst */
+#define RF_TESTSIG_MAX_S         60U        /* hard cap per burst */
 #endif
 #ifndef RF_TESTSIG_COOLDOWN_MS
-#define RF_TESTSIG_COOLDOWN_MS   10000U     /* min gap between bursts */
+#define RF_TESTSIG_COOLDOWN_MS   50U     /* min gap between bursts */
 #endif
 #ifndef RF_TESTSIG_CHIRP_SPAN_HZ
 #define RF_TESTSIG_CHIRP_SPAN_HZ 200000U    /* +-100kHz sweep around freq */
@@ -553,6 +568,6 @@
 #define SAMPLE_BUF_MASK     (SAMPLE_BUF_SIZE - 1U)
 #define SPI_TRANSFER_CHUNK  64U
 #ifndef HISTORY_COUNT
-#define HISTORY_COUNT       8             /* changing it invalidates saved history */
+#define HISTORY_COUNT       100           /* in-RAM browsable ring; SPIFFS pager.csv holds unlimited */
 #endif
 #define MESSAGE_SIZE        160

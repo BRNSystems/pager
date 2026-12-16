@@ -5,6 +5,9 @@ import android.annotation.SuppressLint
 import android.content.pm.PackageManager
 import android.graphics.*
 import android.graphics.drawable.GradientDrawable
+import android.location.Location
+import android.location.LocationListener
+import android.location.LocationManager
 import android.os.Build
 import android.os.Bundle
 import android.text.InputType
@@ -114,10 +117,46 @@ class MainActivity : AppCompatActivity() {
 
     // OokWaveformView / SpectrumChartView: see Charts.kt.
 
+    // ── GPS wardriving ─────────────────────────────────────────────────────
+    private var lastLoc: Location? = null
+    private val gpsListener = object : LocationListener {
+        override fun onLocationChanged(loc: Location) {
+            lastLoc = loc
+            if (ble.isConnected) sendGps(loc)
+        }
+        @Deprecated("Unused") override fun onStatusChanged(p: String?, s: Int, e: android.os.Bundle?) {}
+    }
+
+    @SuppressLint("MissingPermission")
+    private fun startGps() {
+        val lm = getSystemService(LOCATION_SERVICE) as LocationManager
+        listOf(LocationManager.GPS_PROVIDER, LocationManager.NETWORK_PROVIDER).forEach { prov ->
+            if (lm.isProviderEnabled(prov)) {
+                lm.requestLocationUpdates(prov, 10_000L, 10f, gpsListener)
+                lm.getLastKnownLocation(prov)?.let { if (lastLoc == null) lastLoc = it }
+            }
+        }
+    }
+
+    private fun stopGps() {
+        val lm = getSystemService(LOCATION_SERVICE) as LocationManager
+        lm.removeUpdates(gpsListener)
+    }
+
+    private fun sendGps(loc: Location) {
+        val epoch = System.currentTimeMillis() / 1000L
+        ble.send("GPS ${loc.latitude} ${loc.longitude} $epoch")
+    }
+
     // ── Permission launcher ────────────────────────────────────────────────
     private val permLauncher =
         registerForActivityResult(ActivityResultContracts.RequestMultiplePermissions()) { g ->
             if (g.values.all { it }) ble.startScan() else log("BT permissions denied.")
+        }
+
+    private val gpsPermLauncher =
+        registerForActivityResult(ActivityResultContracts.RequestMultiplePermissions()) { g ->
+            if (g.values.any { it }) startGps()
         }
 
     // ======================================================================
@@ -649,7 +688,10 @@ class MainActivity : AppCompatActivity() {
         connectBtn.text = if (on) "Disconnect" else "Connect"
         actionButtons.forEach { it.isEnabled = on }
         autoHandler.removeCallbacksAndMessages(null)
-        if (on) autoRead()
+        if (on) {
+            autoRead()
+            lastLoc?.let { autoHandler.postDelayed({ sendGps(it) }, 2000L) }
+        }
     }
 
     // ── Automatic reads ────────────────────────────────────────────────────
@@ -686,6 +728,14 @@ class MainActivity : AppCompatActivity() {
         } else needed += Manifest.permission.ACCESS_FINE_LOCATION
         val missing = needed.filter { ContextCompat.checkSelfPermission(this, it) != PackageManager.PERMISSION_GRANTED }
         if (missing.isNotEmpty()) permLauncher.launch(missing.toTypedArray())
+        ensureGpsPermissions()
+    }
+
+    private fun ensureGpsPermissions() {
+        val gpsPerms = listOf(Manifest.permission.ACCESS_FINE_LOCATION, Manifest.permission.ACCESS_COARSE_LOCATION)
+        val missing = gpsPerms.filter { ContextCompat.checkSelfPermission(this, it) != PackageManager.PERMISSION_GRANTED }
+        if (missing.isEmpty()) startGps()
+        else gpsPermLauncher.launch(missing.toTypedArray())
     }
 
     private fun onConnectClicked() {
@@ -704,6 +754,18 @@ class MainActivity : AppCompatActivity() {
         }?.also { b -> b.lines.clear(); runOnUiThread { renderReply(b) } }
         if (!cmd.startsWith("RICS")) collectingRics = false
         ble.send(cmd)
+    }
+
+    override fun onResume() {
+        super.onResume()
+        val gpsPerms = listOf(Manifest.permission.ACCESS_FINE_LOCATION, Manifest.permission.ACCESS_COARSE_LOCATION)
+        if (gpsPerms.any { ContextCompat.checkSelfPermission(this, it) == PackageManager.PERMISSION_GRANTED })
+            startGps()
+    }
+
+    override fun onPause() {
+        super.onPause()
+        stopGps()
     }
 
     override fun onDestroy() {
