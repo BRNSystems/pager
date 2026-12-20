@@ -37,7 +37,7 @@ class MainActivity : AppCompatActivity() {
         private val DECODE_RE    = Regex("""^([A-Z0-9\-]+) ([0-9A-Fa-f]+) T=(\d+) REPEATS=(\d+)""")
         private val SENSOR_RE    = Regex("""^SENSOR ([A-Z0-9\-]+) (.+)$""")
         private val AUTO_RE      = Regex("""^AUTO(?:-SAVED)? ([A-Z0-9\-]+) ([0-9A-Fa-f]+)""")
-        private val HUNT_NEW_RE  = Regex("""^RFHUNT (?:NEW|HIT|UPDATE|R) (\S+) CODE=([0-9A-Fa-f]+)(?:\s+T=(\d+)us)?(?:\s+HITS=(\d+))?""")
+        private val HUNT_NEW_RE  = Regex("""^RFHUNT (?:NEW|HIT|UPDATE|R) (\S+) CODE=([0-9A-Fa-f]+)(?:\s+T=(\d+)us)?(?:\s+HITS=(\d+))?(?:.*?RSSI=(-?\d+))?""")
         private val FILE_CHANGED_RE = Regex("""^OK (SAVED|DELETED) (\S+)""")
         private val STATUS_RE    = Regex("""^FREQ ([\d.]+) MHZ MYRIC (\d+) FILTER (ALL|MY) BAUD (\d+) HIST (\d+)(?: BAT (\d+)%)?""")
         private val HIST_RE      = Regex("""^H(\d+) (\d+) (.*)$""")
@@ -53,8 +53,12 @@ class MainActivity : AppCompatActivity() {
     // extension functions, which (being in separate files) can't see
     // private members of this class -- see the split note above onCreate.
     internal val sgzBuf = mutableListOf<Int>()
-    internal data class HuntEntry(val proto: String, val code: String, var hits: Int, var pulseUs: Int)
+    internal data class HuntEntry(val proto: String, val code: String, var hits: Int, var pulseUs: Int,
+                                  var lastHeard: Long = 0L, var rssi: Int? = null)
     internal val huntCodes = mutableMapOf<String, HuntEntry>()
+    internal var huntSortMode = 0              // 0 = most hits, 1 = strongest RSSI, 2 = last-heard
+    internal var autoSaveCaptures = false      // auto-write streamed captures to phone storage
+    internal var captureFreqHz = 433_920_000L  // freq of the last capture, for .sub export
 
     // ── Decode / file-browser state ────────────────────────────────────────
     internal var lastProtocol = "PRINCETON"
@@ -269,16 +273,26 @@ class MainActivity : AppCompatActivity() {
 
     internal fun refreshHuntTable() = runOnUiThread {
         huntTable.removeAllViews()
-        huntCodes.values.sortedByDescending { it.hits }.forEach { e ->
+        val sorted = when (huntSortMode) {
+            2 -> huntCodes.values.sortedByDescending { it.lastHeard }
+            1 -> huntCodes.values.sortedWith(
+                    compareByDescending<HuntEntry> { it.rssi ?: Int.MIN_VALUE }.thenByDescending { it.hits })
+            else -> huntCodes.values.sortedWith(
+                    compareByDescending<HuntEntry> { it.hits }.thenByDescending { it.lastHeard })
+        }
+        sorted.forEach { e ->
             val row = LinearLayout(this).apply {
                 orientation = LinearLayout.HORIZONTAL
                 setPadding(dp(10), dp(8), dp(8), dp(8))
                 background = cardBg()
+                // A single hit is most likely noise — dim it so repeated (real) codes stand out.
+                alpha = if (e.hits <= 1) 0.45f else 1f
                 val lp = LinearLayout.LayoutParams(MATCH, ViewGroup.LayoutParams.WRAP_CONTENT)
                 lp.topMargin = dp(3); layoutParams = lp
             }
             val info = TextView(this).apply {
-                text = "${e.proto}  ${e.code}\n×${e.hits}  T=${e.pulseUs}µs"
+                val rssiStr = e.rssi?.let { "  ${it}dBm" } ?: ""
+                text = "${e.proto}  ${e.code}\n×${e.hits}$rssiStr  T=${e.pulseUs}µs"
                 setTextColor(Color.parseColor("#c9d1d9")); textSize = 11f; typeface = Typeface.MONOSPACE
                 layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
             }
@@ -291,6 +305,39 @@ class MainActivity : AppCompatActivity() {
             }
             row.addView(info); row.addView(replayBtn)
             huntTable.addView(row)
+        }
+    }
+
+    // ======================================================================
+    // Capture auto-save to phone storage (.sub)
+    // ======================================================================
+
+    private fun maybeAutoSaveCapture() { if (autoSaveCaptures) saveCaptureToPhone(auto = true) }
+
+    /** Writes the current streamed pulse buffer to a Flipper .sub file in the
+     *  app's external files dir (no runtime permission needed). internal so the
+     *  SubGHz panel's "Save to phone now" button can call it. */
+    internal fun saveCaptureToPhone(auto: Boolean) {
+        val pulses: List<Int>
+        synchronized(sgzBuf) { pulses = sgzBuf.toList() }
+        if (pulses.isEmpty()) { if (!auto) log("No capture data to save yet."); return }
+        val sb = StringBuilder()
+            .append("Filetype: Flipper SubGhz RAW File\n").append("Version: 1\n")
+            .append("Frequency: $captureFreqHz\n")
+            .append("Preset: FuriHalSubGhzPresetOok650Async\n").append("Protocol: RAW\n")
+        var i = 0
+        while (i < pulses.size) {
+            val end = minOf(i + 80, pulses.size)
+            sb.append("RAW_Data:")
+            for (j in i until end) sb.append(' ').append(if ((j) % 2 == 0) pulses[j] else -pulses[j])
+            sb.append('\n'); i = end
+        }
+        try {
+            val f = java.io.File(getExternalFilesDir(null), "capture_${captureFreqHz}_${System.currentTimeMillis() / 1000}.sub")
+            f.writeText(sb.toString())
+            log("${if (auto) "Auto-saved" else "Saved"} capture (${pulses.size} pulses) → ${f.absolutePath}")
+        } catch (e: Exception) {
+            log("Capture save failed: ${e.message}")
         }
     }
 
@@ -482,6 +529,7 @@ class MainActivity : AppCompatActivity() {
             if (idx >= 0) runOnUiThread { presetSpinner.setSelection(idx) }
         }
         RFCAP_RE.matchEntire(line)?.let { m ->
+            captureFreqHz = m.groupValues[2].toLongOrNull() ?: captureFreqHz
             val mhz = "%.3f".format(m.groupValues[2].toLong() / 1e6)
             runOnUiThread { sgzInfo.text = "Captured ${m.groupValues[1]} pulses @ $mhz MHz"; syncFrequency(mhz) }
         }
@@ -558,6 +606,11 @@ class MainActivity : AppCompatActivity() {
                 }
             }
             return
+        }
+        // ── Stream finished: offer / auto-save the captured pulses ──────────
+        if (line == "RFSTREAM OFF") {
+            runOnUiThread { sgzInfo.text = "Stream stopped (${sgzBuf.size} pulses)" }
+            maybeAutoSaveCapture(); reply(line); return
         }
         // ── File list ──────────────────────────────────────────────────────
         // RFLS prints "name size" per line; take the name token only.
@@ -640,13 +693,19 @@ class MainActivity : AppCompatActivity() {
             val proto = m.groupValues[1]; val code = m.groupValues[2]
             val pulseUs = m.groupValues[3].toIntOrNull() ?: 0
             val hits = m.groupValues[4].toIntOrNull() ?: 1
+            val rssi = m.groupValues[5].toIntOrNull()   // null on older firmware that omits RSSI
             val key = "$proto:$code"
             val existing = huntCodes[key]
             if (existing != null) {
                 existing.hits = hits.coerceAtLeast(existing.hits + 1)
-                if (pulseUs > 0) existing.pulseUs.also { } // keep existing pulse
+                // Fill in the pulse width if the first sighting didn't carry one
+                // (e.g. a bare HIT line seen before the NEW/R line with T=…us).
+                if (pulseUs > 0 && existing.pulseUs == 0) existing.pulseUs = pulseUs
+                // Keep the strongest RSSI ever seen — strong = likely intentional.
+                if (rssi != null) existing.rssi = maxOf(existing.rssi ?: rssi, rssi)
+                existing.lastHeard = System.currentTimeMillis()
             } else {
-                huntCodes[key] = HuntEntry(proto, code, hits, pulseUs)
+                huntCodes[key] = HuntEntry(proto, code, hits, pulseUs, System.currentTimeMillis(), rssi)
             }
             refreshHuntTable()
         }

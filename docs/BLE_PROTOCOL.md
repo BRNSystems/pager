@@ -52,6 +52,26 @@ with that flag on — see `main/pager_config.h` and the README's
 | `RFWAIT [timeout_s] [cap_ms] [MHz] [SAVE [name]]` | Idle until carrier/RSSI activity is seen, then capture. Reports `RFS WAIT RSSI=<dbm>` lines while waiting. |
 | `RFLOOP [tries] [cap_ms] [MHz]` | Repeat capture-and-decode attempts until one decodes or `tries` is exhausted. |
 | `RFHUNT START [mins] [min_hits] [cap_ms] [MHz]` / `STOP` / `RESULTS` / `CLEAR` | Noise-filtered collection: captures repeatedly and keeps only codes seen `min_hits+` times, to separate real remotes from RF noise. |
+
+### RFHUNT emitted lines
+
+The hunter pushes these unsolicited lines as it runs. Each now carries
+`RSSI=<dbm>`, the strongest signal strength seen for that code (sampled
+right after the decode). A stronger signal is more likely a real, nearby,
+intentional transmitter than stray noise that happened to decode, so both
+companion apps can rank/filter by it ("Sort: strongest"). `RSSI` is the
+last field, so older firmware that omits it still parses.
+
+| Line | Meaning |
+|---|---|
+| `RFHUNT NEW <proto> CODE=<hex> T=<us>us FREQ=<hz> RSSI=<dbm> [LAT/LON] [TIME]` | First time a code is seen. |
+| `RFHUNT HIT <proto> CODE=<hex> HITS=<n> RSSI=<dbm>` | A code just reached `min_hits` (promoted from "maybe noise" to confirmed). |
+| `RFHUNT UPDATE <proto> CODE=<hex> HITS=<n> RSSI=<dbm>` | Periodic hit-count update for a confirmed code. |
+| `RFHUNT R <proto> CODE=<hex> HITS=<n> T=<us>us RSSI=<dbm>` | One result row from `RFHUNT RESULTS`. |
+
+The stored `rfhunt.bin` and `rfhunt.csv` also gained an RSSI column
+(storage version bumped to 2; a pre-upgrade `rfhunt.bin` is discarded on
+load rather than misread). The `rflog`/`RFLOG` path is unchanged.
 | `RFBUF CLEAR\|FREQ <MHz>\|ADD <w,...>` / `RFSUB` | Manually build a pulse-width buffer BLE-command-by-command (for scripting a capture without real RF), and dump it Flipper `.sub`-style. |
 | `RFLS` | List SPIFFS files with sizes (`name size` per line, `OK <n> FILES` to finish). |
 | `RFSAVE [name]` / `RFSAVEB [name]` | Save the capture buffer as a Flipper-text `.sub` or this project's compact binary `.ook`. |

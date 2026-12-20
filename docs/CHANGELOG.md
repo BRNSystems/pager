@@ -1,0 +1,60 @@
+# Changelog
+
+Notable behaviour changes. Hardware/MCU/radio sourcing research lives in
+`docs/HARDWARE_RESEARCH.md`.
+
+## Intuitiveness, menu parity, RSSI & QoL pass
+
+### Firmware (`main/main.c`)
+
+- **On-device menu parity.** Everything the phone can drive is now also on
+  the device. New RF TOOLS actions (each reusing the same
+  `ble_handle_command` path as the apps, so behaviour can't drift):
+  - `MOD: <preset>` — cycle & apply the CC1101 modulation preset on-device.
+  - `WAIT + CAPTURE` — `RFWAIT`, then show `N PULSES  −xx dBm` (or
+    `NO SIGNAL`); the pulse buffer is zeroed first so a timeout can't read
+    back a stale count.
+  - `RECORD: START/STOP` — unattended stream-to-flash recording.
+  - `HUNTER: START/STOP` — the noise-filtered hunter.
+  - `BROWSE FILES` / `RUN SCRIPT` — open the new file/script browser.
+- **File / script browser (`UI_FS`).** A list screen (modelled on the
+  saved-log browser) over SPIFFS: `.sub`/`.ook` load+replay, `.scr`
+  run/stop, delete (hold, hold-cue-confirmed). Editing stays phone-only.
+- **`.txt` note peek.** `.txt` files are listed and can be read right on
+  the OLED (first ~160 bytes, word-wrapped) — a small on-device notepad.
+- **RSSI for noise-fighting.** The hunter samples CC1101 RSSI per decode
+  and keeps the strongest per code. `RFHUNT NEW/HIT/UPDATE/R` lines and
+  `rfhunt.bin`/`.csv` gained an `RSSI=<dbm>` field (`rfhunt.bin` storage
+  version → 2; older files are discarded on load, not misread).
+- Earlier in the same pass: fixes to OOK TX/replay, heap-corruption
+  crashes, and BLE connect races (see git history).
+
+### Web companion (`companion/index.html`)
+
+- Tabbed UI (Pager / SubGHz / Capture / Tools) mirroring the Android app,
+  with the log + CLI pinned at the bottom.
+- Auto-save captures to a `.sub` (checkbox + debounce, flushed on
+  `RFSTREAM OFF`); manual "Save now" kept.
+- Hunt table: single-hit rows dimmed; sort by **most hits / strongest
+  (RSSI) / last heard**; RSSI shown per row.
+- Bug fixes: dead `RFSTREAM STOP` ternary; unused stream flag; missing
+  `.green` button style; tab buttons no longer disabled while offline.
+
+### Android companion (`companion-android/`)
+
+- Auto-save captures to `getExternalFilesDir(null)` as `.sub`; manual
+  "Save to phone now".
+- Hunt table: single-hit rows dimmed; three-way sort (most hits /
+  strongest RSSI / last heard); RSSI shown per row.
+- Fix: hunt entries now actually record pulse width and last-heard time.
+- Stays active with the screen off (foreground service).
+
+### Docs
+
+- `docs/HARDWARE_RESEARCH.md` — MCU × radio migration matrix (nRF52 / WCH
+  CH5xx / CMT2300A / keep ESP32-H2 + CC1101), displays, battery/charging,
+  NFC, and the "as flexible as CC1101 without draining the battery"
+  analysis.
+- `docs/ON_DEVICE_MENU.md` — the OLED/button menu map (new).
+- `docs/BLE_PROTOCOL.md` — added the `RFHUNT emitted lines` + RSSI section.
+- `docs/COMPANION_APPS.md` — added the shared QoL behaviours section.

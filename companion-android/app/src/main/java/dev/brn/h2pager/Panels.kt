@@ -210,6 +210,17 @@ internal fun MainActivity.buildSubGhzPanel() = panel {
             send("RFSAVEB sgz_$ts")
         } wt 1f
     ))
+    // Save the streamed pulse buffer to the phone as a Flipper .sub, manually
+    // or automatically after each stream — see saveCaptureToPhone().
+    val autoSaveBtn = btn("Auto-save: OFF") { }
+    autoSaveBtn.setOnClickListener {
+        autoSaveCaptures = !autoSaveCaptures
+        autoSaveBtn.text = if (autoSaveCaptures) "Auto-save: ON" else "Auto-save: OFF"
+    }
+    addView(hrow(
+        btn("Save to phone now") { saveCaptureToPhone(false) } wt 1f,
+        autoSaveBtn wt 1f
+    ))
 
     // ── Long recording (unattended, straight to flash) ──────────────────
     addView(divider())
@@ -250,6 +261,16 @@ internal fun MainActivity.buildSubGhzPanel() = panel {
         btn("Stop",    "RFHUNT STOP")    wt 1f,
         btn("Results", "RFHUNT RESULTS") wt 1f
     ))
+    // Sort toggle: by hit count (noise, seen once, sinks to the bottom and is
+    // dimmed) or by most-recently heard.
+    val huntSortLabels = arrayOf("Sort: most hits", "Sort: strongest", "Sort: last heard")
+    val huntSortBtn = btn(huntSortLabels[huntSortMode]) { }
+    huntSortBtn.setOnClickListener {
+        huntSortMode = (huntSortMode + 1) % 3
+        huntSortBtn.text = huntSortLabels[huntSortMode]
+        refreshHuntTable()
+    }
+    addView(hrow(huntSortBtn wt 1f))
     huntTable = LinearLayout(this@buildSubGhzPanel).apply { orientation = LinearLayout.VERTICAL }
     addView(huntTable)
 }

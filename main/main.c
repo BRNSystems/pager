@@ -777,7 +777,8 @@ enum {
     UI_TX,
     UI_RF,     /* "RF TOOLS": one-button access to the logger/scan/replay */
     UI_RFLOG,  /* browse the saved RF log, same pattern as UI_HISTORY */
-    UI_FA      /* frequency analyzer / spectrum view */
+    UI_FA,     /* frequency analyzer / spectrum view */
+    UI_FS      /* browse saved files (.sub/.ook) or scripts (.scr) */
 };
 
 static TickType_t page_alert_until;
@@ -789,8 +790,21 @@ static unsigned menu_return_screen;
 static uint32_t tune_candidate_hz;
 static unsigned menu_scroll;
 static unsigned rf_action_index;
+static unsigned rf_preset_index;   /* cursor for the on-device modulation-preset cycle */
 static unsigned rflog_cursor;
 static char rf_status_text[32] = "TAP: NEXT; HOLD: GO";
+
+/* On-device file / script browser (UI_FS). */
+#define FS_BROWSE_MAX 24
+static char fs_names[FS_BROWSE_MAX][40];
+static unsigned fs_count;
+static unsigned fs_cursor;
+static bool fs_is_scripts;          /* true = listing .scr, false = .sub/.ook/.txt */
+static char fs_preview[160];        /* first bytes of a .txt note, shown on the OLED */
+static bool fs_preview_active;      /* true while a .txt peek is on screen */
+static void fs_browse_load(bool scripts);
+static void fs_execute(bool long_press);
+static void ui_draw_fs(void);
 
 typedef enum {
     BUTTON_BOOT,
@@ -1001,7 +1015,7 @@ static void ui_draw_tx(void)
     oled_text(0, 55, POCSAG_TX_ENABLE ? tx_status_text : "TX OFF IN BUILD CONFIG");
 }
 
-#define RF_ACTION_COUNT 8U
+#define RF_ACTION_COUNT 14U
 static const char *rf_action_label(unsigned index)
 {
 #if !RF_RAW_ENABLE
@@ -1031,6 +1045,26 @@ static const char *rf_action_label(unsigned index)
         return "BUZZER TEST";
 #else
         return "BUZZER: NOT BUILT";
+#endif
+    case 8: {
+        static char pbuf[28];
+        snprintf(pbuf, sizeof(pbuf), "MOD: %s", cc1101_preset_name(rf_preset_index));
+        return pbuf;
+    }
+    case 9: return "WAIT + CAPTURE";
+    case 10: return rf_rec_active ? "RECORD: STOP" : "RECORD: START";
+    case 11:
+#if RF_HUNT_ENABLE && RF_PRINCETON_ENABLE
+        return rf_hunt_active ? "HUNTER: STOP" : "HUNTER: START";
+#else
+        return "HUNTER: NOT BUILT";
+#endif
+    case 12: return "BROWSE FILES";
+    case 13:
+#if SCRIPT_ENABLE
+        return "RUN SCRIPT";
+#else
+        return "SCRIPTS: NOT BUILT";
 #endif
     default: return "";
     }
@@ -1114,6 +1148,8 @@ static void ui_render(void)
     else if (ui_screen == UI_FA)
         ui_draw_fa();
 #endif
+    else if (ui_screen == UI_FS)
+        ui_draw_fs();
     else
         ui_draw_live();
     if (hold_cue_visible) {
@@ -1165,6 +1201,10 @@ static void ui_short_press(void)
         if (rf_log_count)
             rflog_cursor = (rflog_cursor + 1U) % rf_log_count;
 #endif
+    } else if (ui_screen == UI_FS) {
+        if (fs_preview_active) fs_preview_active = false;   /* tap backs out of a note */
+        else if (fs_count)
+            fs_cursor = (fs_cursor + 1U) % fs_count;
     } else if (ui_screen == UI_LIVE) {
         if (live_page && message_active &&
             text_page + 1U < text_page_count(message_len)) {
@@ -1289,6 +1329,10 @@ static void ui_handle_button(ui_button_id_t button, bool long_press)
                 rf_action_index = (rf_action_index + 1U) % RF_ACTION_COUNT;
             ui_note_activity();
             ui_render();
+        } else if (ui_screen == UI_FS) {
+            fs_execute(long_press);
+            ui_note_activity();
+            ui_render();
         } else if (ui_screen == UI_MENU || ui_screen == UI_TUNE) {
             ui_long_press();
         } else if (ui_screen == UI_HISTORY) {
@@ -1336,6 +1380,12 @@ static void ui_handle_button(ui_button_id_t button, bool long_press)
                 ? (rflog_cursor + rf_log_count - 1U) % rf_log_count
                 : (rflog_cursor + 1U) % rf_log_count;
 #endif
+    } else if (ui_screen == UI_FS) {
+        if (fs_preview_active) fs_preview_active = false;   /* back out of a note */
+        else if (fs_count)
+            fs_cursor = button == BUTTON_UP
+                ? (fs_cursor + fs_count - 1U) % fs_count
+                : (fs_cursor + 1U) % fs_count;
     } else if (history_count) {
         if (ui_screen == UI_LIVE) {
             ui_screen = UI_HISTORY;
@@ -2519,6 +2569,7 @@ typedef struct {
     uint32_t pulse_us;
     uint32_t hits;
     uint32_t freq_hz;
+    int32_t  rssi_dbm;  /* strongest RSSI seen for this code: strong = likely intentional */
     float    lat;      /* GPS at first sighting */
     float    lon;
     uint32_t time_s;   /* epoch at first sighting */
@@ -2531,7 +2582,7 @@ static uint32_t        rf_hunt_cap_ms;
 static TickType_t      rf_hunt_end_tick;
 /* rf_hunt_active declared at top-of-file */
 
-#define RF_HUNT_STORAGE_VERSION 1U
+#define RF_HUNT_STORAGE_VERSION 2U   /* bumped: entry now carries rssi_dbm */
 #define RF_HUNT_SPIFFS_PATH  "/spiffs/rfhunt.bin"
 #define RF_HUNT_CSV_PATH     "/spiffs/rfhunt.csv"
 
@@ -2576,19 +2627,27 @@ static void rf_hunt_poll(void)
 #endif
     if (!got) return;
 
+    /* Sample RSSI right after the decode: a stronger signal is more likely a
+     * real, nearby, intentional transmitter than stray noise that happened to
+     * decode. Tracked per code (strongest wins) so it can rank/filter later. */
+    int rssi = pager_cc1101_rssi_dbm();
+
     /* Dedup by proto+code */
     for (uint32_t i = 0; i < rf_hunt_count; i++) {
         if (rf_hunt_table[i].code == m.code &&
             !strcmp(rf_hunt_table[i].proto, m.name)) {
             uint32_t prev = rf_hunt_table[i].hits++;
+            if (rssi > rf_hunt_table[i].rssi_dbm) rf_hunt_table[i].rssi_dbm = rssi;
             if (prev + 1 == rf_hunt_min_hits)
-                pager_ble_printf("RFHUNT HIT %s CODE=%06lX HITS=%lu\n",
+                pager_ble_printf("RFHUNT HIT %s CODE=%06lX HITS=%lu RSSI=%ld\n",
                                  m.name, (unsigned long)m.code,
-                                 (unsigned long)(prev + 1));
+                                 (unsigned long)(prev + 1),
+                                 (long)rf_hunt_table[i].rssi_dbm);
             else if (rf_hunt_min_hits > 0 && (prev + 1) % 10 == 0)
-                pager_ble_printf("RFHUNT UPDATE %s CODE=%06lX HITS=%lu\n",
+                pager_ble_printf("RFHUNT UPDATE %s CODE=%06lX HITS=%lu RSSI=%ld\n",
                                  m.name, (unsigned long)m.code,
-                                 (unsigned long)(prev + 1));
+                                 (unsigned long)(prev + 1),
+                                 (long)rf_hunt_table[i].rssi_dbm);
             return;
         }
     }
@@ -2598,6 +2657,7 @@ static void rf_hunt_poll(void)
     e->code     = m.code;
     e->pulse_us = m.pulse_us;
     e->hits     = 1;
+    e->rssi_dbm = rssi;
     e->freq_hz  = radio_frequency_hz;
     e->lat      = wardrive_gps_valid ? wardrive_lat : 0.0f;
     e->lon      = wardrive_gps_valid ? wardrive_lon : 0.0f;
@@ -2607,9 +2667,9 @@ static void rf_hunt_poll(void)
     /* Append to unlimited SPIFFS CSV. */
     FILE *hcf = fopen(RF_HUNT_CSV_PATH, "a");
     if (hcf) {
-        fprintf(hcf, "%s,%06lX,%lu,%lu,%.6f,%.6f,%lu\n",
+        fprintf(hcf, "%s,%06lX,%lu,%lu,%ld,%.6f,%.6f,%lu\n",
                 m.name, (unsigned long)m.code, (unsigned long)m.pulse_us,
-                (unsigned long)e->freq_hz, e->lat, e->lon,
+                (unsigned long)e->freq_hz, (long)e->rssi_dbm, e->lat, e->lon,
                 (unsigned long)e->time_s);
         fclose(hcf);
     }
@@ -2620,10 +2680,10 @@ static void rf_hunt_poll(void)
         snprintf(gps, sizeof(gps), " LAT=%.6f LON=%.6f", e->lat, e->lon);
     char ts[24] = "";
     if (e->time_s) snprintf(ts, sizeof(ts), " TIME=%lu", (unsigned long)e->time_s);
-    pager_ble_printf("RFHUNT NEW %s CODE=%06lX T=%luus FREQ=%lu%s%s\n",
+    pager_ble_printf("RFHUNT NEW %s CODE=%06lX T=%luus FREQ=%lu RSSI=%ld%s%s\n",
                      m.name, (unsigned long)m.code,
                      (unsigned long)m.pulse_us, (unsigned long)e->freq_hz,
-                     gps, ts);
+                     (long)e->rssi_dbm, gps, ts);
 }
 
 static void rf_hunt_print_results(void)
@@ -2636,9 +2696,10 @@ static void rf_hunt_print_results(void)
     for (uint32_t i = 0; i < rf_hunt_count; i++) {
         rfhunt_entry_t *e = &rf_hunt_table[i];
         if (e->hits >= rf_hunt_min_hits)
-            pager_ble_printf("RFHUNT R %s CODE=%06lX HITS=%lu T=%luus\n",
+            pager_ble_printf("RFHUNT R %s CODE=%06lX HITS=%lu T=%luus RSSI=%ld\n",
                              e->proto, (unsigned long)e->code,
-                             (unsigned long)e->hits, (unsigned long)e->pulse_us);
+                             (unsigned long)e->hits, (unsigned long)e->pulse_us,
+                             (long)e->rssi_dbm);
     }
 }
 
@@ -3042,8 +3103,176 @@ static void rf_tools_execute(void)
         strlcpy(rf_status_text, "BUZZER NOT BUILT", sizeof(rf_status_text));
 #endif
         break;
+    case 8: /* cycle + apply the next CC1101 modulation preset */
+        if (cc1101_preset_count()) {
+            rf_preset_index = (rf_preset_index + 1U) % cc1101_preset_count();
+            cc1101_apply_preset(rf_preset_index);
+            snprintf(rf_status_text, sizeof(rf_status_text), "PRESET %s",
+                     cc1101_preset_name(rf_preset_index));
+        }
+        break;
+    case 9: { /* wait for a carrier, then capture; show RSSI (strong = intentional) */
+        char cmd[] = "RFWAIT 10 1000";
+        strlcpy(rf_status_text, "WAITING FOR SIGNAL", sizeof(rf_status_text));
+        ui_render();
+        rf_raw_count = 0;                  /* so a timeout (which leaves it stale) reads as NO SIGNAL */
+        ble_handle_command(cmd);           /* same path the phone's RFWAIT uses */
+        int rssi = pager_cc1101_rssi_dbm();
+        if (rf_raw_count)
+            snprintf(rf_status_text, sizeof(rf_status_text), "%u PULSES %d dBm",
+                     (unsigned)rf_raw_count, rssi);
+        else
+            strlcpy(rf_status_text, "NO SIGNAL", sizeof(rf_status_text));
+        break;
+    }
+    case 10: { /* record the live stream straight to flash (unattended) */
+        char start[] = "RFREC START", stop[] = "RFREC STOP";
+        ble_handle_command(rf_rec_active ? stop : start);
+        strlcpy(rf_status_text, rf_rec_active ? "RECORDING..." : "REC STOPPED",
+                sizeof(rf_status_text));
+        break;
+    }
+    case 11: /* noise-filtered RF Hunter (collects repeated = likely-real codes) */
+#if RF_HUNT_ENABLE && RF_PRINCETON_ENABLE
+        {
+            char start[] = "RFHUNT START 0 2", stop[] = "RFHUNT STOP";
+            ble_handle_command(rf_hunt_active ? stop : start);
+            strlcpy(rf_status_text, rf_hunt_active ? "HUNTING..." : "HUNT STOPPED",
+                    sizeof(rf_status_text));
+        }
+#else
+        strlcpy(rf_status_text, "HUNTER NOT BUILT", sizeof(rf_status_text));
+#endif
+        break;
+    case 12: /* open the saved-file browser (.sub/.ook) */
+        fs_browse_load(false);
+        ui_screen = UI_FS;
+        break;
+    case 13: /* open the script runner (.scr) */
+#if SCRIPT_ENABLE
+        fs_browse_load(true);
+        ui_screen = UI_FS;
+#else
+        strlcpy(rf_status_text, "SCRIPTS NOT BUILT", sizeof(rf_status_text));
+#endif
+        break;
     }
 #endif /* RF_RAW_ENABLE */
+}
+
+/* ---------------- On-device file / script browser (UI_FS) --------------- */
+
+/* Enumerate SPIFFS, keeping only .sub/.ook (files) or .scr (scripts). */
+static void fs_browse_load(bool scripts)
+{
+    fs_count = 0;
+    fs_cursor = 0;
+    fs_is_scripts = scripts;
+    DIR *d = opendir("/spiffs");
+    if (!d)
+        return;
+    struct dirent *de;
+    while ((de = readdir(d)) != NULL && fs_count < FS_BROWSE_MAX) {
+        const char *nm = de->d_name;
+        size_t n = strlen(nm);
+        bool match = scripts
+            ? (n > 4 && !strcasecmp(nm + n - 4, ".scr"))
+            : (n > 4 && (!strcasecmp(nm + n - 4, ".sub") ||
+                         !strcasecmp(nm + n - 4, ".ook") ||
+                         !strcasecmp(nm + n - 4, ".txt")));
+        if (match)
+            strlcpy(fs_names[fs_count++], nm, sizeof(fs_names[0]));
+    }
+    closedir(d);
+}
+
+/* SEL short / SEL long on the browser. Actions reuse the same command
+ * dispatcher the phone drives, so behaviour is identical to the apps. */
+static void fs_execute(bool long_press)
+{
+    if (!fs_count)
+        return;
+    char cmd[80];
+    const char *name = fs_names[fs_cursor];
+    if (fs_is_scripts) {
+#if SCRIPT_ENABLE
+        if (long_press) {
+            char stop[] = "SCRIPT STOP";
+            ble_handle_command(stop);
+        } else {
+            char base[40];
+            strlcpy(base, name, sizeof(base));
+            char *dot = strrchr(base, '.');
+            if (dot) *dot = '\0';         /* SCRIPT RUN takes the name without .scr */
+            snprintf(cmd, sizeof(cmd), "SCRIPT RUN %s", base);
+            ble_handle_command(cmd);
+        }
+#endif
+        return;
+    }
+    size_t nlen = strlen(name);
+    bool is_txt = nlen > 4 && !strcasecmp(name + nlen - 4, ".txt");
+    if (is_txt && !long_press) {           /* peek a .txt note right on the OLED */
+        char path[72];
+        snprintf(path, sizeof(path), "/spiffs/%s", name);
+        FILE *f = fopen(path, "r");
+        if (f) {
+            size_t got = fread(fs_preview, 1, sizeof(fs_preview) - 1U, f);
+            fs_preview[got] = '\0';
+            fclose(f);
+        } else {
+            strlcpy(fs_preview, "(cannot open)", sizeof(fs_preview));
+        }
+        fs_preview_active = true;
+        return;
+    }
+    if (long_press) {                     /* delete (the hold-cue already confirmed it) */
+        snprintf(cmd, sizeof(cmd), "RFRM %s", name);
+        ble_handle_command(cmd);
+        fs_browse_load(false);
+    } else {                              /* load + replay (.sub/.ook) */
+        snprintf(cmd, sizeof(cmd), "RFLOAD %s", name);
+        ble_handle_command(cmd);
+        char play[] = "RFPLAY";
+        ble_handle_command(play);
+    }
+}
+
+static void ui_draw_fs(void)
+{
+    if (fs_preview_active) {               /* .txt peek: wrap the note across the screen */
+        oled_text(0, 0, fs_names[fs_cursor]);
+        char lb[22];
+        unsigned col = 0, y = 12;
+        for (unsigned i = 0; fs_preview[i] && y <= 44; i++) {
+            char c = fs_preview[i];
+            if (c == '\r') continue;
+            if (c == '\n' || col >= 21) {
+                lb[col] = '\0';
+                oled_text(0, y, lb);
+                y += 10; col = 0;
+                if (c == '\n') continue;
+            }
+            lb[col++] = c;
+        }
+        if (col && y <= 44) { lb[col] = '\0'; oled_text(0, y, lb); }
+        oled_text(0, 57, "UP/DN: BACK");
+        return;
+    }
+    oled_text(0, 0, fs_is_scripts ? "SCRIPTS" : "SAVED FILES");
+    if (!fs_count) {
+        oled_text(0, 20, "NONE FOUND");
+        oled_text(0, 57, "BOOT:NEXT HOLD:MENU");
+        return;
+    }
+    char line[24];
+    snprintf(line, sizeof(line), "%u/%u", fs_cursor + 1U, fs_count);
+    oled_text(0, 10, line);
+    oled_text(0, 22, fs_names[fs_cursor]);
+    oled_text(0, 36, fs_is_scripts ? "SEL=RUN  HOLD=STOP"
+                                    : "SEL=OPEN  HOLD=DEL");
+    oled_text(0, 49, "UP/DN PICK ITEM");
+    oled_text(0, 57, "BOOT:NEXT HOLD:MENU");
 }
 
 /* ---------------------------- BLE commands ---------------------------- */

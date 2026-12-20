@@ -8,17 +8,24 @@ body{font:15px system-ui;margin:0 auto;max-width:540px;padding:12px;background:#
 h3{margin:0 0 8px}small{color:#8b949e}
 button,input,select{font:inherit;padding:8px 10px;margin:2px 0;border-radius:6px;border:1px solid #30363d;background:#161b22;color:#e6edf3}
 button{background:#238636;border:0;color:#fff;cursor:pointer}button:disabled{background:#21262d;color:#8b949e;cursor:default}
-button.red{background:#b62324} button.blue{background:#1f6feb} button.gray{background:#21262d}
+button.red{background:#b62324} button.blue{background:#1f6feb} button.gray{background:#21262d} button.green{background:#238636}
 #editor-overlay{display:none;position:fixed;inset:0;background:rgba(0,0,0,.6);z-index:50;align-items:center;justify-content:center}
 #editor-overlay.open{display:flex}
 #editor-box{background:#0d1117;border:1px solid #30363d;border-radius:8px;padding:12px;width:min(640px,92vw);max-height:88vh;display:flex;flex-direction:column;gap:8px}
 #editor-text{width:100%;flex:1;min-height:300px;font-family:monospace;font-size:12px;background:#010409;color:#e6edf3;resize:vertical}
 input{width:100%}.row{display:flex;gap:6px;flex-wrap:wrap}.row>*{flex:1;min-width:0}
-#log{height:40vh;overflow:auto;background:#010409;padding:8px;font:12px monospace;white-space:pre-wrap;border-radius:6px;border:1px solid #30363d}
+#log{height:30vh;overflow:auto;background:#010409;padding:8px;font:12px monospace;white-space:pre-wrap;border-radius:6px;border:1px solid #30363d}
 .rx{color:#3fb950}.err{color:#f85149}.tx{color:#58a6ff}.info{color:#d29922}
-details{margin:4px 0}summary{cursor:pointer;color:#58a6ff}
+details{margin:6px 0;border:1px solid #21262d;border-radius:6px;padding:4px 8px;background:#0f141b}
+summary{cursor:pointer;color:#58a6ff;padding:2px 0}
 #cli-row input{flex:3}#cli-row button{flex:1;min-width:60px}
-.sep{border:0;border-top:1px solid #21262d;margin:8px 0}
+/* Tab bar + panes */
+#tabbar{display:flex;gap:4px;position:sticky;top:0;z-index:10;background:#0d1117;padding:6px 0;margin-bottom:4px;border-bottom:1px solid #21262d}
+#tabbar button{flex:1;background:#161b22;color:#8b949e;border:1px solid #30363d;padding:8px 4px;font-size:13px}
+#tabbar button.active{background:#1a2b1f;color:#3fb950;border-color:#238636}
+.tab-pane{display:none}
+.tab-pane.active{display:block}
+.pane-hint{font-size:11px;color:#8b949e;margin:2px 0 8px}
 /* SubGHz live panel */
 #sgz-wave{display:block;width:100%;background:#010409;border-radius:4px;border:1px solid #30363d}
 #sgz-rssi-bar{height:10px;background:#21262d;border-radius:4px;overflow:hidden;margin:4px 0}
@@ -28,7 +35,68 @@ details{margin:4px 0}summary{cursor:pointer;color:#58a6ff}
 </style></head><body>
 <h3>H2 Pager <small id="st">disconnected</small></h3>
 <button id="conn" style="width:100%">Connect</button>
-<div id="sensor-banner" style="display:none;padding:6px 10px;background:#1a2635;border:1px solid #1f6feb;border-radius:4px;color:#58a6ff;font-family:monospace;font-size:12px;margin-bottom:6px"></div>
+<div id="sensor-banner" style="display:none;padding:6px 10px;background:#1a2635;border:1px solid #1f6feb;border-radius:4px;color:#58a6ff;font-family:monospace;font-size:12px;margin:6px 0"></div>
+
+<div id="tabbar">
+  <button data-tab="pager" class="active">Pager</button>
+  <button data-tab="subghz">SubGHz</button>
+  <button data-tab="capture">Capture</button>
+  <button data-tab="tools">Tools</button>
+</div>
+
+<!-- ============================ PAGER TAB ============================ -->
+<div class="tab-pane active" id="pane-pager">
+<div class="pane-hint">Send and monitor POCSAG pages; set frequency, RIC and filter.</div>
+
+<details open><summary>POCSAG TX / Status</summary>
+<div class="row">
+  <input id="ric" placeholder="RIC" inputmode="numeric" style="flex:1">
+  <input id="txt" placeholder="Message (max 32)" maxlength="32" style="flex:3">
+</div>
+<div class="row">
+  <button data-s="1">Send page</button>
+  <button data-c="STATUS">Status</button>
+  <button data-c="HIST 5">History</button>
+  <button data-c="RICS">RIC list</button>
+</div>
+<div class="row">
+  <input id="freq" placeholder="MHz (e.g. 433.92)" inputmode="decimal">
+  <button data-f="1">Set freq</button>
+  <button data-c="MYRIC">My RIC…</button>
+</div>
+<div class="row">
+  <button data-c="FILTER ALL">Filter: ALL</button>
+  <button data-c="FILTER MY">Filter: MY</button>
+  <button data-c="CLEAR" class="gray">Clear history</button>
+</div>
+</details>
+
+<details><summary>CC1101 Presets</summary>
+<div class="row">
+  <select id="preset-sel" style="flex:3;background:#161b22;color:#e6edf3;border:1px solid #30363d;border-radius:4px;padding:6px">
+    <option value="OOK650">OOK650 — 650 kHz BW (Flipper wide)</option>
+    <option value="OOK270">OOK270 — 270 kHz BW (Flipper narrow)</option>
+    <option value="FSK9K6">FSK9K6 — 2-FSK 9600 baud</option>
+    <option value="FSK2K4">FSK2K4 — 2-FSK 2400 baud</option>
+    <option value="GFSK9K9">GFSK9K9 — Gaussian FSK 9.99 kbps (sensors, Oregon v3)</option>
+    <option value="POCSAG">POCSAG — restore POCSAG defaults</option>
+  </select>
+  <button id="preset-apply" class="blue">Apply</button>
+  <button id="preset-list" class="gray">List</button>
+</div>
+</details>
+
+<details><summary>Settings</summary>
+<div class="row">
+  <button data-c="SLEEP ON">Sleep: ON</button>
+  <button data-c="SLEEP OFF">Sleep: OFF</button>
+</div>
+</details>
+</div>
+
+<!-- ============================ SUBGHZ TAB =========================== -->
+<div class="tab-pane" id="pane-subghz">
+<div class="pane-hint">Live sub-GHz view, passive collection and spectrum. Set MHz in the SubGHz Live box or leave blank for the current frequency.</div>
 
 <details open><summary>SubGHz Live</summary>
 <canvas id="sgz-wave" width="400" height="80"></canvas>
@@ -53,7 +121,6 @@ details{margin:4px 0}summary{cursor:pointer;color:#58a6ff}
 </div>
 </details>
 
-<hr class="sep">
 <details><summary>RF Hunter (noise-filtered collection)</summary>
 <div class="row">
   <input id="hunt-mins" placeholder="mins (0=∞)" inputmode="numeric" style="flex:1">
@@ -66,70 +133,74 @@ details{margin:4px 0}summary{cursor:pointer;color:#58a6ff}
   <button data-c="RFHUNT RESULTS">Results</button>
   <button data-c="RFHUNT CLEAR" class="gray">Clear</button>
 </div>
+<div class="row" style="margin-top:4px">
+  <select id="hunt-sort" style="flex:1;background:#161b22;color:#e6edf3;border:1px solid #30363d;border-radius:4px;padding:6px">
+    <option value="hits">Sort: most hits (noise sinks)</option>
+    <option value="strong">Sort: strongest signal</option>
+    <option value="recent">Sort: last heard</option>
+  </select>
+</div>
 <div id="hunt-table" style="margin-top:4px"></div>
 </details>
 
-<hr class="sep">
-<details><summary>Device Scripts (.scr files)</summary>
+<details><summary>RF Logger (passive sniffer)</summary>
 <div class="row">
-  <button id="scr-list" class="gray">List scripts</button>
-  <input id="scr-name" placeholder="script name (no .scr)" style="flex:2">
-  <button id="scr-run" class="blue">Run</button>
-  <button data-c="SCRIPT STOP" class="gray">Stop</button>
+  <button data-c="RFLOG ON">Logger: start</button>
+  <button data-c="RFLOG OFF">Logger: stop</button>
+  <button data-c="RFLOG">Logger status</button>
 </div>
 <div class="row">
-  <button id="scr-new" class="gray">+ New script</button>
-</div>
-<div id="scr-files" style="font-size:11px;color:#8b949e;margin:4px 0"></div>
-<div id="scr-out" style="font-size:11px;color:#d29922;margin:4px 0;max-height:80px;overflow:auto"></div>
-<details style="margin-top:4px"><summary style="color:#8b949e;font-size:11px">Upload a .scr file (writes it to the device over BLE)</summary>
-<div class="row">
-  <input id="scr-upload-name" placeholder="name (e.g. myhunt)" style="flex:2">
-  <label style="flex:1"><button class="gray" onclick="document.getElementById('scr-upload').click()" style="width:100%">Choose file</button>
-  <input type="file" id="scr-upload" accept=".scr,.txt" style="display:none"></label>
-</div>
-</details>
-</details>
-
-<div id="editor-overlay">
-  <div id="editor-box">
-    <strong id="editor-title" style="font-size:13px"></strong>
-    <textarea id="editor-text" spellcheck="false"></textarea>
-    <div class="row">
-      <button id="editor-save" class="blue">Save (RFPUT)</button>
-      <button id="editor-cancel" class="gray">Cancel</button>
-    </div>
-  </div>
-</div>
-
-<hr class="sep">
-<div id="log"></div>
-
-<hr class="sep">
-<details open><summary>POCSAG TX / Status</summary>
-<div class="row">
-  <input id="ric" placeholder="RIC" inputmode="numeric" style="flex:1">
-  <input id="txt" placeholder="Message (max 32)" maxlength="32" style="flex:3">
-</div>
-<div class="row">
-  <button data-s="1">Send page</button>
-  <button data-c="STATUS">Status</button>
-  <button data-c="HIST 5">History</button>
-  <button data-c="RICS">RIC list</button>
-</div>
-<div class="row">
-  <input id="freq" placeholder="MHz (e.g. 433.92)" inputmode="decimal">
-  <button data-f="1">Set freq</button>
-  <button data-c="MYRIC">My RIC…</button>
-</div>
-<div class="row">
-  <button data-c="FILTER ALL">Filter: ALL</button>
-  <button data-c="FILTER MY">Filter: MY</button>
-  <button data-c="CLEAR" class="gray">Clear history</button>
+  <button data-c="RFLOGREAD">Read log</button>
+  <button id="rflogplay-btn">Replay latest</button>
+  <button id="rflogplay5-btn">Replay latest 5s</button>
+  <button data-c="RFLOGCLEAR" class="gray">Clear log</button>
 </div>
 </details>
 
-<hr class="sep">
+<details><summary>Frequency Analyzer (live RSSI)</summary>
+<div class="row">
+  <input id="fa-center" placeholder="Center MHz (433.92)" inputmode="decimal" style="flex:2">
+  <input id="fa-step" placeholder="Step kHz (50)" inputmode="numeric" style="flex:1">
+</div>
+<div class="row">
+  <button id="fa-start" class="blue">FA Start</button>
+  <button id="fa-stop" class="gray">FA Stop</button>
+  <button id="fa-ble" class="gray">FA+BLE</button>
+</div>
+<canvas id="fa-canvas" width="400" height="120" style="display:block;margin:4px 0;width:100%;background:#010409;border-radius:4px"></canvas>
+<div id="fa-status" style="font-size:11px;color:#8b949e"></div>
+</details>
+
+<details><summary>Frequency Scanner (RSSI)</summary>
+<div class="row">
+  <input id="scan-start" placeholder="Start MHz (433.0)" inputmode="decimal" style="flex:1">
+  <input id="scan-stop" placeholder="Stop MHz (434.0)" inputmode="decimal" style="flex:1">
+  <input id="scan-step" placeholder="Step kHz (50)" inputmode="numeric" style="flex:1">
+</div>
+<div class="row">
+  <button id="scan-btn" class="blue">Scan</button>
+  <button id="scan-chart-btn" class="gray" disabled>Show chart</button>
+</div>
+<div id="scan-results" style="font-size:11px;color:#8b949e;max-height:120px;overflow:auto"></div>
+</details>
+
+<details><summary>Rolling-code Gimmick Replay</summary>
+<div class="row">
+  <button data-c="RFROLLREPLAY">Gimmick replay (NOT RollJam)</button>
+</div>
+<div style="font-size:11px;color:#8b949e;margin:2px 0 6px">
+  Capture a remote far from the target with RF Raw Capture (Capture tab),
+  walk back in range, then tap this. One radio, no jamming step — a real
+  rolling-code receiver will almost certainly reject the stale code.
+  Novelty only, not a working attack.
+</div>
+</details>
+</div>
+
+<!-- =========================== CAPTURE TAB =========================== -->
+<div class="tab-pane" id="pane-capture">
+<div class="pane-hint">Capture raw pulses, decode and resend fixed-code protocols, brute-force, and .sub import/export.</div>
+
 <details open><summary>RF Raw Capture / Replay</summary>
 <div class="row">
   <button id="rfcap">Capture (1s)</button>
@@ -146,10 +217,11 @@ details{margin:4px 0}summary{cursor:pointer;color:#58a6ff}
   <label style="flex:1"><button class="gray" onclick="document.getElementById('sub-load').click()" style="width:100%">Load .sub file</button>
   <input type="file" id="sub-load" accept=".sub" style="display:none"></label>
 </div>
+<div class="row"><label style="flex:1;font-size:12px;color:#8b949e;display:flex;align-items:center;gap:6px">
+  <input type="checkbox" id="auto-save" style="width:auto;flex:0"> Auto-save .sub to phone after each capture</label></div>
 <div id="rfd-status" style="font-size:12px;color:#8b949e;margin:4px 0"></div>
 </details>
 
-<hr class="sep">
 <details open><summary>Fixed-code Protocols (Princeton / CAME / NICE …)</summary>
 <div class="row">
   <input id="code" placeholder="Decoded code (hex)" style="flex:2">
@@ -161,35 +233,6 @@ details{margin:4px 0}summary{cursor:pointer;color:#58a6ff}
 </div>
 </details>
 
-<hr class="sep">
-<details><summary>RF Logger (passive sniffer)</summary>
-<div class="row">
-  <button data-c="RFLOG ON">Logger: start</button>
-  <button data-c="RFLOG OFF">Logger: stop</button>
-  <button data-c="RFLOG">Logger status</button>
-</div>
-<div class="row">
-  <button data-c="RFLOGREAD">Read log</button>
-  <button id="rflogplay-btn">Replay latest</button>
-  <button id="rflogplay5-btn">Replay latest 5s</button>
-  <button data-c="RFLOGCLEAR" class="gray">Clear log</button>
-</div>
-</details>
-
-<hr class="sep">
-<details><summary>Rolling-code Gimmick Replay</summary>
-<div class="row">
-  <button data-c="RFROLLREPLAY">Gimmick replay (NOT RollJam)</button>
-</div>
-<div style="font-size:11px;color:#8b949e;margin:2px 0 6px">
-  Capture a remote far from the target with RF Raw Capture above, walk
-  back in range, then tap this. One radio, no jamming step — a real
-  rolling-code receiver will almost certainly reject the stale code.
-  Novelty only, not a working attack.
-</div>
-</details>
-
-<hr class="sep">
 <details><summary>Fixed-code Bruteforce</summary>
 <div class="row">
   <input id="brute-proto" placeholder="Protocol (e.g. CAME)" style="flex:1">
@@ -211,32 +254,6 @@ details{margin:4px 0}summary{cursor:pointer;color:#58a6ff}
 </div>
 </details>
 
-<hr class="sep">
-<details><summary>rfcat-compatible Bridge</summary>
-<div class="row">
-  <button data-c="RFCAT ON" class="blue">RFCAT: ON</button>
-  <button data-c="RFCAT OFF" class="gray">RFCAT: OFF</button>
-  <button data-c="RFCAT STATUS" class="gray">Status</button>
-</div>
-<div style="font-size:11px;color:#8b949e;margin:2px 0 6px">
-  Toggles the bridge over BLE, but the actual rfcat traffic itself runs
-  over the device's USB console link, not BLE — see
-  tools/rfcat_serial_shim.py.
-</div>
-</details>
-
-<hr class="sep">
-<details><summary>Buzzer</summary>
-<div class="row">
-  <button data-c="BUZZER TEST" class="blue">Test chirp</button>
-  <input id="buzzer-freq" placeholder="Freq Hz (2700)" inputmode="numeric" style="flex:1">
-  <input id="buzzer-ms" placeholder="ms (150)" inputmode="numeric" style="flex:1">
-  <button id="buzzer-beep">Beep</button>
-  <button data-c="BUZZER OFF" class="gray">Off</button>
-</div>
-</details>
-
-<hr class="sep">
 <details><summary>RF Test-Signal Generator (SDR testing — NOT jamming)</summary>
 <div style="font-size:11px;color:#f85149;margin:2px 0 6px">
   For testing YOUR OWN SDR/receiver only. Never aim this at anyone else's
@@ -255,8 +272,33 @@ details{margin:4px 0}summary{cursor:pointer;color:#58a6ff}
   <button id="testsig-go" class="red">Run (confirms)</button>
 </div>
 </details>
+</div>
 
-<hr class="sep">
+<!-- ============================ TOOLS TAB ============================ -->
+<div class="tab-pane" id="pane-tools">
+<div class="pane-hint">Device scripts and files, the rfcat bridge, and the buzzer.</div>
+
+<details open><summary>Device Scripts (.scr files)</summary>
+<div class="row">
+  <button id="scr-list" class="gray">List scripts</button>
+  <input id="scr-name" placeholder="script name (no .scr)" style="flex:2">
+  <button id="scr-run" class="blue">Run</button>
+  <button data-c="SCRIPT STOP" class="gray">Stop</button>
+</div>
+<div class="row">
+  <button id="scr-new" class="gray">+ New script</button>
+</div>
+<div id="scr-files" style="font-size:11px;color:#8b949e;margin:4px 0"></div>
+<div id="scr-out" style="font-size:11px;color:#d29922;margin:4px 0;max-height:80px;overflow:auto"></div>
+<details style="margin-top:4px"><summary style="color:#8b949e;font-size:11px">Upload a .scr file (writes it to the device over BLE)</summary>
+<div class="row">
+  <input id="scr-upload-name" placeholder="name (e.g. myhunt)" style="flex:2">
+  <label style="flex:1"><button class="gray" onclick="document.getElementById('scr-upload').click()" style="width:100%">Choose file</button>
+  <input type="file" id="scr-upload" accept=".scr,.txt" style="display:none"></label>
+</div>
+</details>
+</details>
+
 <details><summary>Device File System (.sub files)</summary>
 <div class="row">
   <button id="rfls-btn">List files</button>
@@ -269,67 +311,50 @@ details{margin:4px 0}summary{cursor:pointer;color:#58a6ff}
 <div id="fs-list" style="font-size:12px;color:#8b949e;margin:4px 0;min-height:20px"></div>
 </details>
 
-<hr class="sep">
-<details><summary>CC1101 Presets</summary>
+<details><summary>rfcat-compatible Bridge</summary>
 <div class="row">
-  <select id="preset-sel" style="flex:3;background:#161b22;color:#e6edf3;border:1px solid #30363d;border-radius:4px;padding:6px">
-    <option value="OOK650">OOK650 — 650 kHz BW (Flipper wide)</option>
-    <option value="OOK270">OOK270 — 270 kHz BW (Flipper narrow)</option>
-    <option value="FSK9K6">FSK9K6 — 2-FSK 9600 baud</option>
-    <option value="FSK2K4">FSK2K4 — 2-FSK 2400 baud</option>
-    <option value="GFSK9K9">GFSK9K9 — Gaussian FSK 9.99 kbps (sensors, Oregon v3)</option>
-    <option value="POCSAG">POCSAG — restore POCSAG defaults</option>
-  </select>
-  <button id="preset-apply" class="blue">Apply</button>
-  <button id="preset-list" class="gray">List</button>
+  <button data-c="RFCAT ON" class="blue">RFCAT: ON</button>
+  <button data-c="RFCAT OFF" class="gray">RFCAT: OFF</button>
+  <button data-c="RFCAT STATUS" class="gray">Status</button>
+</div>
+<div style="font-size:11px;color:#8b949e;margin:2px 0 6px">
+  Toggles the bridge over BLE, but the actual rfcat traffic itself runs
+  over the device's USB console link, not BLE — see
+  tools/rfcat_serial_shim.py.
 </div>
 </details>
 
-<hr class="sep">
-<details><summary>Frequency Analyzer (live RSSI)</summary>
+<details><summary>Buzzer</summary>
 <div class="row">
-  <input id="fa-center" placeholder="Center MHz (433.92)" inputmode="decimal" style="flex:2">
-  <input id="fa-step" placeholder="Step kHz (50)" inputmode="numeric" style="flex:1">
-</div>
-<div class="row">
-  <button id="fa-start" class="blue">FA Start</button>
-  <button id="fa-stop" class="gray">FA Stop</button>
-  <button id="fa-ble" class="gray">FA+BLE</button>
-</div>
-<canvas id="fa-canvas" width="400" height="120" style="display:block;margin:4px 0;width:100%;background:#010409;border-radius:4px"></canvas>
-<div id="fa-status" style="font-size:11px;color:#8b949e"></div>
-</details>
-
-<hr class="sep">
-<details><summary>Frequency Scanner (RSSI)</summary>
-<div class="row">
-  <input id="scan-start" placeholder="Start MHz (433.0)" inputmode="decimal" style="flex:1">
-  <input id="scan-stop" placeholder="Stop MHz (434.0)" inputmode="decimal" style="flex:1">
-  <input id="scan-step" placeholder="Step kHz (50)" inputmode="numeric" style="flex:1">
-</div>
-<div class="row">
-  <button id="scan-btn" class="blue">Scan</button>
-  <button id="scan-chart-btn" class="gray" disabled>Show chart</button>
-</div>
-<div id="scan-results" style="font-size:11px;color:#8b949e;max-height:120px;overflow:auto"></div>
-</details>
-
-<hr class="sep">
-<details><summary>Settings</summary>
-<div class="row">
-  <button data-c="SLEEP ON">Sleep: ON</button>
-  <button data-c="SLEEP OFF">Sleep: OFF</button>
+  <button data-c="BUZZER TEST" class="blue">Test chirp</button>
+  <input id="buzzer-freq" placeholder="Freq Hz (2700)" inputmode="numeric" style="flex:1">
+  <input id="buzzer-ms" placeholder="ms (150)" inputmode="numeric" style="flex:1">
+  <button id="buzzer-beep">Beep</button>
+  <button data-c="BUZZER OFF" class="gray">Off</button>
 </div>
 </details>
+</div>
 
-<hr class="sep">
-<details open><summary>Raw CLI</summary>
-<div class="row" id="cli-row">
+<!-- ======================= Editor modal (global) ===================== -->
+<div id="editor-overlay">
+  <div id="editor-box">
+    <strong id="editor-title" style="font-size:13px"></strong>
+    <textarea id="editor-text" spellcheck="false"></textarea>
+    <div class="row">
+      <button id="editor-save" class="blue">Save (RFPUT)</button>
+      <button id="editor-cancel" class="gray">Cancel</button>
+    </div>
+  </div>
+</div>
+
+<!-- ========================= Log (always shown) ====================== -->
+<div style="margin-top:8px"><small>Raw log</small></div>
+<div id="log"></div>
+<div class="row" id="cli-row" style="margin-top:4px">
   <input id="cli" placeholder="Command (e.g. STATUS, RFLOGPLAY 0 5)">
   <button id="cli-send" disabled>Send</button>
 </div>
 <div id="cli-history" style="font-size:11px;color:#8b949e"></div>
-</details>
 
 <script>
 const U=s=>`6e400${s}-b5a3-f393-e0a9-e50e24dcca9e`, $=id=>document.getElementById(id);
@@ -341,6 +366,16 @@ let scrFiles=[];
 let sgzBuf=[];      // accumulated waveform pulses for the live canvas
 
 const log=(t,c='')=>{const d=document.createElement('div');d.className=c;d.textContent=t;$('log').append(d);$('log').scrollTop=1e9};
+
+// ── Tab switching ─────────────────────────────────────────────────────
+function showTab(name){
+  for(const b of document.querySelectorAll('#tabbar button'))
+    b.classList.toggle('active', b.dataset.tab===name);
+  for(const p of document.querySelectorAll('.tab-pane'))
+    p.classList.toggle('active', p.id==='pane-'+name);
+}
+for(const b of document.querySelectorAll('#tabbar button'))
+  b.addEventListener('click', ()=>showTab(b.dataset.tab));
 
 // Matches "PRINCETON A1B2C3 T=350 REPEATS=4 BITS=24"
 const decRe=/^([A-Z0-9-]+) ([0-9A-Fa-f]+) T=(\d+) REPEATS=(\d+)(?:\s+BITS=(\d+))?$/;
@@ -363,6 +398,9 @@ function handleLine(l) {
     rfd.push(...parts.map(Number).filter(x=>x>0));
     $('rfd-status').textContent = `Captured ${rfd.length} pulses`;
     if (rfd.length > 0) { $('export-sub').disabled = false; }
+    // One-shot RFCAP has no explicit end marker: treat a 700 ms gap in RFD
+    // lines as "capture complete" so auto-save can fire once.
+    clearTimeout(capTimer); capTimer = setTimeout(maybeAutoSave, 700);
     return; // don't clutter log with raw data lines
   }
   if (l.startsWith('RFCAP ')) {
@@ -410,6 +448,7 @@ function handleLine(l) {
       $('rfd-status').textContent = `Stream done: ${rfd.length} pulses`;
       $('export-sub').disabled = false;
       $('sgz-info').textContent = `Done: ${rfd.length} pulses`;
+      clearTimeout(capTimer); maybeAutoSave();
     }
     streamBuf = [];
   }
@@ -481,7 +520,7 @@ function handleLine(l) {
 }
 
 const on=v=>{
-  for(const b of document.querySelectorAll('button:not(#conn,#export-sub)'))b.disabled=!v;
+  for(const b of document.querySelectorAll('button:not(#conn):not(#export-sub):not([data-tab])'))b.disabled=!v;
   $('cli-send').disabled=!v;
   $('st').textContent=v?'connected':'disconnected';
   $('conn').textContent=v?'Disconnect':'Connect';
@@ -696,9 +735,9 @@ $('scan-chart-btn').addEventListener('click',()=>{
   const d=$('scan-results'); d.innerHTML=svg;
 });
 
-// .sub file export
-$('export-sub').addEventListener('click',()=>{
-  if(!rfd.length){ alert('No capture data yet.'); return; }
+// .sub file export (shared by the Export button and auto-save)
+function exportSub(auto){
+  if(!rfd.length){ if(!auto) alert('No capture data yet.'); return; }
   const lines = ['Filetype: Flipper SubGhz RAW File','Version: 1',
     `Frequency: ${rfFreq}`,
     'Preset: FuriHalSubGhzPresetOok650Async','Protocol: RAW'];
@@ -710,9 +749,14 @@ $('export-sub').addEventListener('click',()=>{
   const blob=new Blob([lines.join('\n')+'\n'],{type:'text/plain'});
   const a=document.createElement('a');
   a.href=URL.createObjectURL(blob);
-  a.download=`capture_${rfFreq}.sub`;
+  a.download=`capture_${rfFreq}_${Math.floor(Date.now()/1000)}.sub`;
   a.click(); URL.revokeObjectURL(a.href);
-});
+  log(`${auto?'Auto-saved':'Saved'} capture (${rfd.length} pulses) → ${a.download}`,'info');
+}
+// Fires on capture completion; only saves when the Auto-save box is ticked.
+let capTimer=null;
+function maybeAutoSave(){ if($('auto-save')&&$('auto-save').checked) exportSub(true); }
+$('export-sub').addEventListener('click',()=>exportSub(false));
 
 // .sub file import — parse and upload to device via RFBUF
 $('sub-load').addEventListener('change',async e=>{
@@ -797,7 +841,7 @@ $('sgz-stream').addEventListener('click', () => {
   send('RFSTREAM START' + sgzFreqArg());
 });
 $('sgz-stop').addEventListener('click', () => {
-  send(rf_stream_active_flag ? 'RFSTREAM STOP' : 'RFSTREAM STOP');
+  send('RFSTREAM STOP');
   $('sgz-info').textContent = 'Stopped.';
 });
 $('sgz-replay').addEventListener('click', () => send('RFPLAY' + sgzFreqArg()));
@@ -815,41 +859,54 @@ $('rec-start').addEventListener('click', () => {
 });
 $('rec-stop').addEventListener('click', () => send('RFREC STOP'));
 $('rec-status').addEventListener('click', () => send('RFREC STATUS'));
-let rf_stream_active_flag = false;
 
 // ── RF Hunter ─────────────────────────────────────────────────────────
 function handleHuntLine(l) {
   // RFHUNT NEW PRINCETON CODE=A1B2C3 T=350us FREQ=433920000
   // RFHUNT HIT PRINCETON CODE=A1B2C3 HITS=3
   // RFHUNT R PRINCETON CODE=A1B2C3 HITS=5 T=350us
-  const newM = /^RFHUNT NEW (\S+) CODE=([0-9A-F]+) T=(\d+)us/.exec(l);
-  const hitM = /^RFHUNT (?:HIT|UPDATE) (\S+) CODE=([0-9A-F]+) HITS=(\d+)/.exec(l);
-  const resM = /^RFHUNT R (\S+) CODE=([0-9A-F]+) HITS=(\d+) T=(\d+)us/.exec(l);
+  const newM = /^RFHUNT NEW (\S+) CODE=([0-9A-F]+) T=(\d+)us(?:.*?RSSI=(-?\d+))?/.exec(l);
+  const hitM = /^RFHUNT (?:HIT|UPDATE) (\S+) CODE=([0-9A-F]+) HITS=(\d+)(?:.*?RSSI=(-?\d+))?/.exec(l);
+  const resM = /^RFHUNT R (\S+) CODE=([0-9A-F]+) HITS=(\d+) T=(\d+)us(?:.*?RSSI=(-?\d+))?/.exec(l);
   const doneM = /^RFHUNT DONE/.exec(l);
+  const t = Date.now();
+  // keep the strongest RSSI ever seen for a code (strong = likely intentional)
+  const strongest = (prev, now) => now==null ? prev : prev==null ? now : Math.max(prev, now);
   if (newM) {
     const key = newM[1]+newM[2];
-    huntCodes[key] = {proto:newM[1], code:newM[2], hits:1, pulse_us:parseInt(newM[3])};
+    huntCodes[key] = {proto:newM[1], code:newM[2], hits:1, pulse_us:parseInt(newM[3]), last:t,
+                      rssi: newM[4]!=null ? parseInt(newM[4]) : null};
   } else if (hitM) {
     const key = hitM[1]+hitM[2];
-    if (huntCodes[key]) huntCodes[key].hits = parseInt(hitM[3]);
-    else huntCodes[key] = {proto:hitM[1], code:hitM[2], hits:parseInt(hitM[3]), pulse_us:0};
+    const r = hitM[4]!=null ? parseInt(hitM[4]) : null;
+    if (huntCodes[key]) { huntCodes[key].hits = parseInt(hitM[3]); huntCodes[key].last = t;
+                          huntCodes[key].rssi = strongest(huntCodes[key].rssi, r); }
+    else huntCodes[key] = {proto:hitM[1], code:hitM[2], hits:parseInt(hitM[3]), pulse_us:0, last:t, rssi:r};
   } else if (resM) {
     const key = resM[1]+resM[2];
-    huntCodes[key] = {proto:resM[1], code:resM[2], hits:parseInt(resM[3]), pulse_us:parseInt(resM[4])};
+    huntCodes[key] = {proto:resM[1], code:resM[2], hits:parseInt(resM[3]), pulse_us:parseInt(resM[4]), last:t,
+                      rssi: resM[5]!=null ? parseInt(resM[5]) : null};
   }
   if (newM || hitM || resM || doneM) renderHuntTable();
 }
 
 function renderHuntTable() {
   const tbl = $('hunt-table');
-  const entries = Object.values(huntCodes).sort((a,b)=>b.hits-a.hits);
+  const sortKey = ($('hunt-sort') && $('hunt-sort').value) || 'hits';
+  const entries = Object.values(huntCodes).sort((a,b)=>
+    sortKey==='recent' ? (b.last||0)-(a.last||0)
+    : sortKey==='strong' ? (((b.rssi??-999)-(a.rssi??-999)) || (b.hits-a.hits))
+    : ((b.hits-a.hits) || ((b.last||0)-(a.last||0))));
   if (!entries.length) { tbl.textContent = ''; return; }
   tbl.innerHTML = '';
   entries.forEach(e => {
     const row = document.createElement('div');
     row.className = 'hunt-row';
+    // A single hit is most likely noise — dim it so repeated (real) codes stand out.
+    row.style.opacity = e.hits <= 1 ? '0.45' : '1';
+    const rssi = e.rssi!=null ? ` ${e.rssi}dBm` : '';
     row.innerHTML = `<span>${e.proto} ${e.code}</span>
-      <span>×${e.hits} T=${e.pulse_us}µs
+      <span>×${e.hits}${rssi} T=${e.pulse_us}µs
         <button onclick="send('RFCODESEND ${e.proto} ${e.code}')" style="font-size:10px;padding:2px 6px;margin-left:4px">Replay</button>
       </span>`;
     tbl.appendChild(row);
@@ -866,6 +923,7 @@ $('hunt-start').addEventListener('click', () => {
   send(cmd);
 });
 $('hunt-stop').addEventListener('click', () => send('RFHUNT STOP'));
+$('hunt-sort').addEventListener('change', renderHuntTable);
 
 // ── Scripts ───────────────────────────────────────────────────────────
 $('scr-list').addEventListener('click', () => {

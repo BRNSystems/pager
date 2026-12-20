@@ -60,6 +60,26 @@ anonymous-object-valued properties with their own backing state, and
 Kotlin extension *properties* can't hold backing fields — that pattern
 needs a real class, not an extension.
 
+## Shared QoL behaviours (both apps)
+
+These are implemented independently in each app but behave the same, so a
+capture or hunt session looks identical whichever client you use:
+
+- **Auto-save captures to the phone.** A toggle (web: the *Auto-save*
+  checkbox; Android: the *Auto-save: OFF/ON* button) writes each finished
+  stream capture to a Flipper `.sub` on the phone without a manual Save —
+  web via `exportSub(auto)` + a debounce timer flushed on `RFSTREAM OFF`;
+  Android via `maybeAutoSaveCapture()` → `saveCaptureToPhone(auto=true)`
+  into `getExternalFilesDir(null)`. Both also keep a manual "Save now".
+- **Noise-fighting hunt table.** A code seen only once is most likely
+  noise, so both dim single-hit rows (≈45% opacity) and offer a sort
+  control. The sort cycles three ways: **most hits** (noise sinks to the
+  bottom), **strongest** (by the `RSSI=<dbm>` the device now reports —
+  strong = likely a real, intentional transmitter), and **last heard**.
+  Each row shows `×hits`, the dBm when known, and pulse width. See the
+  `RFHUNT emitted lines` table in `docs/BLE_PROTOCOL.md` for the field
+  format the apps parse (RSSI is optional, so older firmware still works).
+
 ## Keeping both in sync
 
 When a firmware command/feature is added, check `docs/BLE_PROTOCOL.md`'s

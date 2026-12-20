@@ -4,6 +4,7 @@ An experimental ESP-IDF 6.0 pager tool for 1200-baud POCSAG using an ESP32-H2, C
 
 For deeper reference docs beyond this overview, see `docs/`:
 - [`docs/ARCHITECTURE.md`](docs/ARCHITECTURE.md) — firmware module map and data flow.
+- [`docs/ON_DEVICE_MENU.md`](docs/ON_DEVICE_MENU.md) — the OLED/button menu map (RF TOOLS, file/script browser, `.txt` note peek).
 - [`docs/BLE_PROTOCOL.md`](docs/BLE_PROTOCOL.md) — full BLE command reference.
 - [`docs/SCRIPTING.md`](docs/SCRIPTING.md) — `.scr` script language reference.
 - [`docs/COMPANION_APPS.md`](docs/COMPANION_APPS.md) — web and Android companion app structure.
@@ -11,7 +12,7 @@ For deeper reference docs beyond this overview, see `docs/`:
 
 ## Hardware Pins
 
-All button inputs are active-low and use the ESP32-H2 internal pull-ups. Connect external pushbuttons between their GPIO and GND. BOOT remains available as a complete single-button fallback: the entire menu, including every RF tool (logger, scan, replay, saved-log browsing, clear), is reachable with just a tap/hold on BOOT — works equally well wired to a single magnetic reed switch instead of a pushbutton.
+All button inputs are active-low and use the ESP32-H2 internal pull-ups. Connect external pushbuttons between their GPIO and GND. BOOT remains available as a complete single-button fallback: the entire menu, including every RF tool (logger, scan, replay, saved-log browsing, clear, modulation presets, wait-capture, unattended record, hunter, and the file/script browser), is reachable with just a tap/hold on BOOT — works equally well wired to a single magnetic reed switch instead of a pushbutton.
 
 | ESP32-H2 GPIO | Function |
 | --- | --- |
