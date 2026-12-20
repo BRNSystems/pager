@@ -75,6 +75,59 @@ All are BLE + 2.4 GHz only; none replaces the sub-GHz radio.
 
 ---
 
+## 2.5 Module-side ranking (least RF matching / antenna / cert work)
+
+The question "which MCU is best *from the module side*" is not the same as
+"which chip is best." It asks: which one can I **buy as a finished,
+pre-certified module** — antenna, 2.4 GHz matching network, crystal(s) and
+DC-DC already on it — so I do **zero** RF layout and **zero** of my own
+radiated-emissions certification? That is the single biggest "other work"
+you avoid, and it is worth more than a few cents of chip BOM.
+
+Crucial point about "integrated matching": the on-die antenna matching in
+**WCH CH592/CH585** only saves a *handful of passives* on a **bare-chip**
+design. It does **not** give you an antenna, a tuned 50 Ω feed, or a
+certification — you still lay out and tune the RF yourself. So "integrated
+matching" and "least matching work" point in **opposite** directions:
+integrated-match chips exist to make bare-chip boards cheaper, which is the
+hard path, not the module path.
+
+| MCU | Finished certified module? | Example part | ~1-off | Solderability | Module-side verdict |
+| --- | --- | --- | --- | --- | --- |
+| **ESP32-H2** | ✅ Espressif-made | **ESP32-H2-MINI-1(-N4)** | ~$3.5–5 | castellated, reflow / careful hand | **Best overall here:** cheapest certified module *and* zero new toolchain — it's what we already run |
+| **nRF52832** | ✅ many vendors | **Raytac MDBT42Q-512KV2** | ~$6–10 (→~$6 vol) | **castellated, hand-solderable** | **Best if migrating MCU:** FCC/CE/TELEC, antenna+match+32 MHz+DC-DC on board, open SDK |
+| **nRF52840** | ✅ many vendors | **Raytac MDBT50Q-1MV2** (USB) | ~$9–13 (→~$6 vol) | under-pad → needs stencil/reflow (MDBT50Q-**P** / 42Q for hand-solder) | Pick only if you want USB + 1 MB flash; harder to hand-solder |
+| **Telink TLSR8258** | ⚠️ a few (mostly lighting) | Ai-Thinker etc. | low | varies | Modules exist but thin Western support/docs; not worth it here |
+| **nRF54L15** | ⚠️ emerging | (few, 2025-new) | higher | — | Ecosystem still filling in; revisit later |
+| **WCH CH592 / CH585** | ❌ **none certified** | bare QFN only; community boards (Elecrow CH591D, WeAct) are **dev-only, uncertified** | chip sub-$1 | QFN, you design the RF PCB | **Worst on module side** despite on-die match — you own the antenna, RF layout *and* the certification |
+
+**Module-side takeaways**
+
+1. **Cheapest finished module + no toolchain change = ESP32-H2-MINI-1.**
+   Since the project is already on the H2, "the best module" may simply be
+   *keep the H2 as a module* and spend the effort on the radio + power,
+   not on a risky MCU port. (It stays 2.4 GHz-only — unchanged from today.)
+2. **If you do migrate for battery, go nRF52832 as a Raytac MDBT42Q**, not
+   bare silicon: it is the most "drop-in" low-power BLE module — certified,
+   castellated, hand-solderable, antenna + matching + crystal + DC-DC all
+   on board, and Zephyr/Arduino support. nRF52840 (MDBT50Q) only if USB or
+   1 MB flash is needed, accepting the harder under-pad footprint.
+3. **WCH's price win costs you the module path.** CH592F/CH585 are great
+   *chip* prices and the CH585 on-die NFC is genuinely unique, but there is
+   no reputable certified module — you take on RF design **and** your own
+   regulatory certification. Only choose WCH if you're committed to a
+   bare-chip board spin and the cert work that implies.
+4. **The sub-GHz side is a module regardless:** CC1101 breakout modules
+   (with antenna) are ~$1–2 and ubiquitous; CMT2300A finished modules are
+   rarer. So "least matching work" overall = **MCU module + CC1101
+   module**, keeping both radios off your own RF layout entirely.
+
+*(Prices are snapshots from distributor listings pulled while writing this
+and must be re-checked live — see §10. Module certs: confirm on the
+vendor's datasheet / the FCC/CE/TELEC database before relying on them.)*
+
+---
+
 ## 3. Sub-GHz radio candidates
 
 | Radio | Freq | Modulation | TX power | RX sens. | FIFO | Bus | LCSC 1-off | Notes |
@@ -99,6 +152,24 @@ All are BLE + 2.4 GHz only; none replaces the sub-GHz radio.
   risk. If it can't cleanly async-out like GDO0, the capture/replay engine needs rework.
 - **If you keep CC1101:** no firmware change, but you inherit TI's pricing/availability and the
   family's long-term de-emphasis.
+
+### 3.1 Radio as a finished module (so the sub-GHz RF is never your layout)
+
+Same logic as the MCU module-side ranking (§2.5): buy the radio as a
+finished SPI module with the antenna, matching and crystal on board, so you
+wire SPI + a couple of GPIOs and do no RF layout. Both candidate radios
+have ready modules from Ebyte (Chengdu), stocked at LCSC:
+
+| Radio | Module | LCSC | ~1-off | TX | Interface | Notes |
+| --- | --- | --- | --- | --- | --- | --- |
+| **CC1101** | **Ebyte E07-400M10S** (**SMD stamp-hole**, 410–450 MHz) | C2965513 | ~$3 | +10 dBm | SPI + GDO0/GDO2 | **Use this for a reflowed PCB** — drop-in for today's firmware (GDO0 async), reflows with the board. |
+| **CC1101** | Ebyte E07-M1101D-TH (through-hole 2.54 mm) | C108549 | ~$2.8–4.5 | +10 dBm | same | Header version for breadboard/prototyping only; not for the SMD board. |
+| **CC1101** | Ebyte E07-M1101D-SMA | (retail) | ~$2.5–3.7 | +10 dBm | same | DIP board + SMA antenna jack; prototyping. |
+| **CMT2300A** | **Ebyte E49-400M20S** (SMD stamp) | C2764961 | ~$1.7–1.9 | +20 dBm | SPI + GPIO | Cheapest + strongest TX; marketed as a CC1101/Si4463 "replacement." **Gated on the async-raw check above** before it can run this firmware. |
+
+So the whole radio problem reduces to a $2–3 (CC1101) or ~$1.8
+(CMT2300A) module and a 6-wire harness — see `docs/DEVICE_BOM.md` for the
+full device BOM + schematic built around these.
 
 ---
 

@@ -54,7 +54,14 @@ Notable behaviour changes. Hardware/MCU/radio sourcing research lives in
 - `docs/HARDWARE_RESEARCH.md` — MCU × radio migration matrix (nRF52 / WCH
   CH5xx / CMT2300A / keep ESP32-H2 + CC1101), displays, battery/charging,
   NFC, and the "as flexible as CC1101 without draining the battery"
-  analysis.
+  analysis. Added the **module-side ranking** (§2.5: least RF/matching/cert
+  work — ESP32-H2-MINI-1 / Raytac MDBT42Q win; WCH loses despite on-die
+  match) and the **radio-module** table (§3.1: CC1101 `E07-400M10S` SMD,
+  CMT2300A `E49-400M20S`).
+- `docs/DEVICE_BOM.md` (new) — two complete module-based device BOMs +
+  schematic (ASCII + Mermaid) targeting a **single-reflow SMD PCB**: Device
+  A (ESP32-H2-MINI-1 + CC1101, runs today's firmware) and Device B (Raytac
+  MDBT42Q/nRF52832 + CC1101, battery migration), plus the CMT2300A swap.
 - `docs/ON_DEVICE_MENU.md` — the OLED/button menu map (new).
 - `docs/BLE_PROTOCOL.md` — added the `RFHUNT emitted lines` + RSSI section.
 - `docs/COMPANION_APPS.md` — added the shared QoL behaviours section.

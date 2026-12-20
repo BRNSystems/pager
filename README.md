@@ -6,6 +6,8 @@ For deeper reference docs beyond this overview, see `docs/`:
 - [`docs/ARCHITECTURE.md`](docs/ARCHITECTURE.md) — firmware module map and data flow.
 - [`docs/ON_DEVICE_MENU.md`](docs/ON_DEVICE_MENU.md) — the OLED/button menu map (RF TOOLS, file/script browser, `.txt` note peek).
 - [`docs/BLE_PROTOCOL.md`](docs/BLE_PROTOCOL.md) — full BLE command reference.
+- [`docs/HARDWARE_RESEARCH.md`](docs/HARDWARE_RESEARCH.md) — MCU/radio/display/power migration research (module-side ranking, radio modules).
+- [`docs/DEVICE_BOM.md`](docs/DEVICE_BOM.md) — module-based device BOM + schematic for an SMD/reflow PCB.
 - [`docs/SCRIPTING.md`](docs/SCRIPTING.md) — `.scr` script language reference.
 - [`docs/COMPANION_APPS.md`](docs/COMPANION_APPS.md) — web and Android companion app structure.
 - [`docs/TOOLS.md`](docs/TOOLS.md) — `tools/rfcat_serial_shim.py`, `tools/urh_bridge.py`.
