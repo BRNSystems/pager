@@ -26,6 +26,13 @@ Notable behaviour changes. Hardware/MCU/radio sourcing research lives in
     (it waits while a PIN entry is in progress).
   - It no longer crashes a GATT callback on connect (GPS start on a binder
     thread).
+- **Carrier no longer stays on after a stream:** the pager unkeys after
+  2.5 s without frames, and the app sends `AUDIO STOP` once a song has
+  played out.
+- **SRD warning no longer nags:**
+  - Confirming resends the command (no second press).
+  - "Don't ask again" re-arms the override silently after pager restarts.
+  - *Override off* clears it.
 - **Audio mode handling:**
   - The audio mode is saved, except WFM (~180 kHz), which always reverts
     to NFM on reboot.

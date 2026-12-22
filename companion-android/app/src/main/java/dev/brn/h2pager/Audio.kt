@@ -110,6 +110,7 @@ class AudioTxStreamer(
     private val sendFrame: (ByteArray) -> Unit,
     private val onLog: (String) -> Unit,
     private val backlog: () -> Int = { 0 },        // frames queued in the BLE link
+    private val onEnded: () -> Unit = {},          // source finished by itself (not stop())
 ) {
     @Volatile private var running = false
     private var thread: Thread? = null
@@ -183,6 +184,11 @@ class AudioTxStreamer(
         running = true
         thread = Thread({
             try { body() } catch (e: Exception) { onLog("Audio $name stopped: ${e.message}") }
+            if (running && armed) {
+                // Natural end: let the pager play out its buffer, then unkey.
+                Thread.sleep(min(bufMs.toLong(), 1500L) + 100L)
+                if (running) onEnded()
+            }
             running = false
         }, "audio-tx-$name").apply { start() }
     }

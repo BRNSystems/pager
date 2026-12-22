@@ -168,7 +168,11 @@ internal fun MainActivity.buildMusicPanel() = panel {
         override fun onNothingSelected(p: AdapterView<*>?) {}
     }
     addView(hrow(btn("SRD check") { send("AUDIO STATUS") } wt 1f,
-        btn("Override off") { send("AUDIO OVERRIDE OFF") } wt 1f))
+        btn("Override off") {
+            // also forget "don't ask again"
+            getSharedPreferences(CompanionService.PREFS, android.content.Context.MODE_PRIVATE).edit().putBoolean("reg_always", false).apply()
+            send("AUDIO OVERRIDE OFF")
+        } wt 1f))
     addView(hrow(primaryBtn("Apply") {
         val f = mFreq.str(); send(if (f.isNotEmpty()) "AUDIO FREQ $f" else "AUDIO FREQ GLOBAL")
         val (mode, rate) = MODES[devSpin.selectedItemPosition]

@@ -553,8 +553,20 @@ class MainActivity : AppCompatActivity() {
 
     /** Firmware refused an audio TX that breaks SK/EU SRD rules: warn, allow override. */
     private fun showRegWarning(reason: String, cmd: String) = runOnUiThread {
+        val prefs = getSharedPreferences(CompanionService.PREFS, MODE_PRIVATE)
+        // Remembered choice: the pager forgets its override on every restart,
+        // so re-arm it silently and resend what the user pressed.
+        if (prefs.getBoolean("reg_always", false)) {
+            log("SRD warning ($reason): transmitting anyway (remembered; Music → Override off to ask again).")
+            send("AUDIO OVERRIDE ON", silent = true); send("AUDIO $cmd", silent = true)
+            return@runOnUiThread
+        }
         if (regDialogOpen) return@runOnUiThread
         regDialogOpen = true
+        val always = android.widget.CheckBox(this).apply {
+            text = "Don't ask again (I have a licence / dummy load / I know the band)"
+            setPadding(dp(8), dp(8), dp(8), dp(8))
+        }
         val what = when {
             cmd == "STREAM VOICE" -> "voice from the phone microphone"
             cmd.startsWith("STREAM") -> "a song streamed from the phone"
@@ -568,7 +580,12 @@ class MainActivity : AppCompatActivity() {
                 "frequency/power: voice is OK on 434.040–434.790 MHz at ≤10 mW, " +
                 "and music/tones are excluded from all SRD bands.\n\n" +
                 "Transmit anyway? Warnings stay off until you turn the override off or the pager restarts.")
-            .setPositiveButton("Transmit anyway") { _, _ -> send("AUDIO OVERRIDE ON") }
+            .setView(always)
+            .setPositiveButton("Transmit anyway") { _, _ ->
+                if (always.isChecked) prefs.edit().putBoolean("reg_always", true).apply()
+                send("AUDIO OVERRIDE ON")
+                send("AUDIO $cmd")                       // no second press needed
+            }
             .setNegativeButton("Cancel") { _, _ ->
                 if (cmd == "STREAM") CompanionService.audio(this, "stop")
             }

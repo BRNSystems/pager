@@ -130,7 +130,8 @@ class CompanionService : Service() {
             link.preferredAddress = a
         }
         tx = AudioTxStreamer(applicationContext, { link.mtu - 3 }, { link.sendAudio(it) },
-            { broadcast(KIND_LOG, it) }, { link.audioBacklog })
+            { broadcast(KIND_LOG, it) }, { link.audioBacklog },
+            onEnded = { main.post { link.send("AUDIO STOP"); link.setHighPriority(false) } })
         locationManager = getSystemService(LOCATION_SERVICE) as LocationManager
     }
 

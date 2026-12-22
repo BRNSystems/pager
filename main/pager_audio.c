@@ -952,6 +952,9 @@ static void ima_block(const uint8_t *b, size_t len)
     }
 }
 
+static volatile int64_t s_last_frame_us;
+#define STREAM_IDLE_US 2500000               /* no frames for 2.5 s = stream over: unkey */
+
 static bool s_stream_pcm8;
 void pager_audio_stream_format(bool pcm8) { s_stream_pcm8 = pcm8; }
 bool pager_audio_stream_is_pcm8(void) { return s_stream_pcm8; }
@@ -967,6 +970,7 @@ void pager_audio_stream_begin(void)
     s_prefill = s_rate * AUDIO_PREFILL_MS / 1000U;
     if (s_prefill > s_ring_size / 2U) s_prefill = s_ring_size / 2U;
     s_buffering = true;
+    s_last_frame_us = esp_timer_get_time();
     s_src = SRC_STREAM;
     strlcpy(s_status, "STREAM BUFFERING", sizeof(s_status));
 }
@@ -974,6 +978,7 @@ void pager_audio_stream_begin(void)
 void pager_audio_stream_push(const uint8_t *frame, size_t len)
 {
     if (!s_active || s_src != SRC_STREAM) return;
+    s_last_frame_us = esp_timer_get_time();
     if (s_stream_pcm8) {
         if (AUDIO_RING_SIZE - (s_wr - s_rd) < len) { s_underruns++; return; }   /* overrun: drop */
         for (size_t i = 0; i < len; i++) ring_push16((int32_t)(int8_t)frame[i] * 256);
@@ -1038,6 +1043,14 @@ bool pager_audio_service(void)
             s_step = 0;
         }
     } else if (s_src == SRC_STREAM) {
+        /* The phone finished (or vanished) without AUDIO STOP: don't leave
+         * an unmodulated carrier on until the max-time cap. */
+        if (s_wr == s_rd && now - s_last_frame_us > STREAM_IDLE_US) {
+            pager_audio_stop();
+            strlcpy(s_status, "STREAM ENDED", sizeof(s_status));
+            pager_ble_send("OK AUDIO STOP (stream ended, carrier off)\n");
+            return false;
+        }
         snprintf(s_status, sizeof(s_status), s_buffering ? "STREAM BUF %lu" : "STREAM %lu UR%lu",
                  (unsigned long)s_stream_frames, (unsigned long)s_underruns);
     } else if (s_src == SRC_RX) {
