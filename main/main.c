@@ -814,6 +814,7 @@ static pager_audio_cfg_t audio_cfg = {
     .power = PAGER_AUDIO_PWR_LOW,
     .ctcss_dhz = 0,
     .max_s = AUDIO_MAX_S,
+    .mode = PAGER_AUDIO_MODE_NFM,
 };
 static bool audio_ensure_tx(bool voice);
 static void audio_stop_all(void);
@@ -1032,7 +1033,7 @@ static void ui_draw_menu(void)
 
 #if AUDIO_ENABLE
 /* MUSIC rows: every built-in tune, then the fixed actions below. */
-enum { AUDIO_ROW_TONE, AUDIO_ROW_STREAM, AUDIO_ROW_RX, AUDIO_ROW_POWER, AUDIO_ROW_STOP, AUDIO_FIXED_ROWS };
+enum { AUDIO_ROW_TONE, AUDIO_ROW_STREAM, AUDIO_ROW_RX, AUDIO_ROW_POWER, AUDIO_ROW_MODE, AUDIO_ROW_STOP, AUDIO_FIXED_ROWS };
 static unsigned audio_row_count(void) { return pager_audio_tune_count() + AUDIO_FIXED_ROWS; }
 
 static void ui_draw_audio(void)
@@ -1052,6 +1053,10 @@ static void ui_draw_audio(void)
         case AUDIO_ROW_RX:     strlcpy(line, "RX AUDIO TO PHONE", sizeof(line)); break;
         case AUDIO_ROW_POWER:
             snprintf(line, sizeof(line), "POWER: %s", pager_audio_power_name(audio_cfg.power));
+            break;
+        case AUDIO_ROW_MODE:
+            snprintf(line, sizeof(line), "MODE: %s %luK", pager_audio_mode_name(audio_cfg.mode),
+                     (unsigned long)(pager_audio_mode_rate(audio_cfg.mode) / 1000U));
             break;
         default:               strlcpy(line, "STOP", sizeof(line)); break;
         }
@@ -1095,6 +1100,10 @@ static void audio_execute(void)
         break;
     case AUDIO_ROW_POWER:
         audio_cfg.power = (pager_audio_power_t)((audio_cfg.power + 1U) % PAGER_AUDIO_PWR_COUNT);
+        break;
+    case AUDIO_ROW_MODE:
+        audio_cfg.mode = (pager_audio_mode_t)((audio_cfg.mode + 1U) % PAGER_AUDIO_MODE_COUNT);
+        audio_cfg.deviation_hz = pager_audio_mode_default_dev(audio_cfg.mode);
         break;
     default:
         audio_stop_all();
@@ -2412,6 +2421,10 @@ static const char *radio_busy_reason(void)
  * the user can override (AUDIO OVERRIDE ON / confirm dialog / SEL again). */
 static const char *audio_reg_problem(uint32_t f, pager_audio_power_t pwr, bool voice)
 {
+    if (audio_cfg.mode == PAGER_AUDIO_MODE_WFM)
+        return "WFM ~180KHZ: HAM/BENCH ONLY";
+    /* Carson bandwidth of the current deviation + mode audio bandwidth */
+    uint32_t occ = 2U * (audio_cfg.deviation_hz + pager_audio_mode_audio_bw(audio_cfg.mode));
     bool b433 = f >= 433050000UL && f <= 434790000UL;
     bool b869v = f >= 869700000UL && f <= 870000000UL;
     if (!b433 && !b869v)
@@ -2421,6 +2434,8 @@ static const char *audio_reg_problem(uint32_t f, pager_audio_power_t pwr, bool v
         return "MUSIC/TONES BANNED ON SRD";
     if (b433 && f < 434040000UL && pwr > PAGER_AUDIO_PWR_MID)
         return "VOICE <434.04 MAX 1MW (MID)";
+    if (b433 && f >= 434040000UL && occ > 25000U)
+        return "CHANNEL >25KHZ (LOWER DEV/MODE)";
     if (b869v && pwr > PAGER_AUDIO_PWR_MID)
         return "869.7-870 MAX 5MW (MID)";
     return NULL;
@@ -2462,6 +2477,7 @@ static void audio_stop_all(void)
         return;
     pager_audio_stop();
     rf_raw_end();
+    pager_ble_set_fast(false);
 }
 
 static bool audio_start_rx(uint32_t freq_hz)
@@ -2480,6 +2496,7 @@ static bool audio_start_rx(uint32_t freq_hz)
         rf_raw_end();
         return false;
     }
+    pager_ble_set_fast(true);                /* 16 kbit/s of notifications */
     return true;
 }
 
@@ -2519,7 +2536,9 @@ static bool audio_play(const char *what)
  * bytes instead of ADPCM frames. The host task only copies into a ring; the
  * main loop does the (slow, blocking) SPIFFS writes and acknowledges every
  * 2 KB with "UPLOAD <received>", which the phone uses as its send window. */
-#define UPLOAD_RING_SIZE 8192U
+#define UPLOAD_RING_SIZE 12288U   /* window = 8 KB, acks every 1 KB */
+#define UPLOAD_WINDOW    8192U
+#define UPLOAD_CHUNK     1024U
 static uint8_t *upload_ring;
 static volatile uint32_t upload_wr, upload_rd;
 static volatile bool upload_overflow;
@@ -2545,6 +2564,7 @@ static void upload_finish(const char *result)
     upload_fp = NULL;
     free(upload_ring);
     upload_ring = NULL;
+    if (!pager_audio_active()) pager_ble_set_fast(false);
     pager_ble_printf("%s %s %lu\n", result, upload_name, (unsigned long)upload_done);
 }
 
@@ -2555,10 +2575,10 @@ static void upload_service(void)
         upload_finish("ERR UPLOAD OVERFLOW");
         return;
     }
-    uint8_t chunk[256];
+    uint8_t *chunk = upload_ring + UPLOAD_RING_SIZE;   /* scratch after the ring */
     while (upload_rd != upload_wr && upload_left) {
         uint32_t n = 0;
-        while (n < sizeof(chunk) && upload_rd + n != upload_wr && n < upload_left) {
+        while (n < UPLOAD_CHUNK && upload_rd + n != upload_wr && n < upload_left) {
             chunk[n] = upload_ring[(upload_rd + n) % UPLOAD_RING_SIZE];
             n++;
         }
@@ -2569,7 +2589,7 @@ static void upload_service(void)
     }
     if (!upload_left) {
         upload_finish("OK UPLOADED");
-    } else if (upload_done - upload_acked >= 2048U) {
+    } else if (upload_done - upload_acked >= 1024U) {
         upload_acked = upload_done;
         pager_ble_printf("UPLOAD %lu\n", (unsigned long)upload_done);
     }
@@ -5600,6 +5620,8 @@ static void ble_handle_command(char *line)
                 pager_ble_printf("AUDIO SRD VOICE=%s MUSIC=%s OVERRIDE=%s\n", rv ? rv : "OK",
                                  rm ? rm : "OK", audio_override ? "ON" : "OFF");
             }
+            pager_ble_printf("AUDIO MODE=%s RATE=%lu LINK %s\n", pager_audio_mode_name(audio_cfg.mode),
+                             (unsigned long)pager_audio_mode_rate(audio_cfg.mode), pager_ble_link_info());
             pager_ble_printf("AUDIO %s %s FREQ=%lu DEV=%lu PWR=%s CTCSS=%lu.%lu\n",
                              pager_audio_active() ? "ON" : "OFF", pager_audio_status(),
                              (unsigned long)audio_cfg.freq_hz, (unsigned long)audio_cfg.deviation_hz,
@@ -5620,13 +5642,14 @@ static void ble_handle_command(char *line)
             }
             char path[72];
             snprintf(path, sizeof(path), "/spiffs/%s", name);
-            upload_ring = malloc(UPLOAD_RING_SIZE);
+            upload_ring = malloc(UPLOAD_RING_SIZE + UPLOAD_CHUNK);
             upload_fp = upload_ring ? fopen(path, "wb") : NULL;
             if (!upload_fp) { free(upload_ring); upload_ring = NULL; pager_ble_send("ERR UPLOAD OPEN\n"); return; }
             strlcpy(upload_name, name, sizeof(upload_name));
             upload_wr = upload_rd = 0; upload_overflow = false;
             upload_left = (uint32_t)size; upload_done = upload_acked = 0;
-            pager_ble_printf("OK UPLOAD READY %s %lu WINDOW %u\n", name, size, UPLOAD_RING_SIZE / 2U);
+            pager_ble_set_fast(true);
+            pager_ble_printf("OK UPLOAD READY %s %lu WINDOW %u\n", name, size, UPLOAD_WINDOW);
         } else if (!strcmp(sub, "UPLOAD_ABORT")) {
             if (upload_fp) upload_finish("ERR UPLOAD ABORTED");
         } else if (!strcmp(sub, "TUNES")) {
@@ -5652,7 +5675,8 @@ static void ble_handle_command(char *line)
             bool voice = val && !strcasecmp(val, "VOICE");
             if (!audio_ensure_tx(voice)) { AUDIO_TX_FAIL(voice ? "STREAM VOICE" : "STREAM"); return; }
             pager_audio_stream_begin();
-            pager_ble_send("OK AUDIO STREAM IMA4 8000\n");
+            pager_ble_set_fast(true);
+            pager_ble_printf("OK AUDIO STREAM IMA4 %lu\n", (unsigned long)pager_audio_rate());
         } else if (!strcmp(sub, "RX")) {
             float mhz = 0.0f;
             uint32_t hz = val && *val && sscanf(val, "%f", &mhz) == 1 && mhz > 280.0f
@@ -5668,9 +5692,22 @@ static void ble_handle_command(char *line)
             }
             audio_cfg.freq_hz = (uint32_t)(mhz * 1000000.0f + 0.5f);
             pager_ble_printf("OK AUDIO FREQ %lu (applies on next start)\n", (unsigned long)audio_cfg.freq_hz);
+        } else if (!strcmp(sub, "MODE")) {
+            unsigned m = PAGER_AUDIO_MODE_COUNT;
+            for (unsigned i = 0; val && i < PAGER_AUDIO_MODE_COUNT; i++)
+                if (!strcasecmp(val, pager_audio_mode_name((pager_audio_mode_t)i))) m = i;
+            if (m == PAGER_AUDIO_MODE_COUNT) {
+                pager_ble_printf("AUDIO MODE %s %lu DEV %lu (NFM|WIDE|WFM)\n", pager_audio_mode_name(audio_cfg.mode),
+                                 (unsigned long)pager_audio_mode_rate(audio_cfg.mode), (unsigned long)audio_cfg.deviation_hz);
+                return;
+            }
+            audio_cfg.mode = (pager_audio_mode_t)m;
+            audio_cfg.deviation_hz = pager_audio_mode_default_dev(audio_cfg.mode);
+            pager_ble_printf("OK AUDIO MODE %s %lu DEV %lu (applies on next start)\n", pager_audio_mode_name(audio_cfg.mode),
+                             (unsigned long)pager_audio_mode_rate(audio_cfg.mode), (unsigned long)audio_cfg.deviation_hz);
         } else if (!strcmp(sub, "DEV")) {
             uint32_t hz;
-            if (!val || !parse_u32(val, 20000U, &hz) || hz < 1600U) { pager_ble_send("ERR USAGE: AUDIO DEV <1600-20000 Hz>\n"); return; }
+            if (!val || !parse_u32(val, 100000U, &hz) || hz < 1600U) { pager_ble_send("ERR USAGE: AUDIO DEV <1600-100000 Hz>\n"); return; }
             audio_cfg.deviation_hz = hz;
             pager_ble_printf("OK AUDIO DEV %lu\n", (unsigned long)hz);
         } else if (!strcmp(sub, "PWR")) {
@@ -5689,7 +5726,7 @@ static void ble_handle_command(char *line)
             audio_cfg.ctcss_dhz = (uint32_t)(hz * 10.0f + 0.5f);
             pager_ble_send("OK AUDIO CTCSS (applies on next start)\n");
         } else {
-            pager_ble_send("ERR USAGE: AUDIO STATUS|STOP|TUNES|TONE [hz]|PLAY <x>|STREAM [VOICE]|RX [MHz]|FREQ|DEV|PWR|CTCSS|OVERRIDE ON|OFF\n");
+            pager_ble_send("ERR USAGE: AUDIO STATUS|STOP|TUNES|TONE [hz]|PLAY <x>|STREAM [VOICE]|RX [MHz]|FREQ|DEV|PWR|CTCSS|MODE NFM|WIDE|WFM|OVERRIDE ON|OFF\n");
         }
 #undef AUDIO_TX_FAIL
 #endif /* AUDIO_ENABLE && BLE_ALLOW_AUDIO */
@@ -6129,8 +6166,17 @@ void app_main(void)
 #endif
 #if AUDIO_ENABLE
         upload_service();
+        {   /* jitter-buffer level for the phone's pacing, 4x a second */
+            static TickType_t last_fill;
+            if (pager_audio_streaming() && xTaskGetTickCount() - last_fill >= pdMS_TO_TICKS(250)) {
+                last_fill = xTaskGetTickCount();
+                pager_ble_printf("AUDIO FILL %lu UR%lu\n", (unsigned long)pager_audio_stream_fill_ms(),
+                                 (unsigned long)pager_audio_stream_underruns());
+            }
+        }
         if (pager_audio_active() && !pager_audio_service()) {
             rf_raw_end();                    /* tune/file finished or time limit */
+            pager_ble_set_fast(false);
             pager_ble_printf("AUDIO END %s\n", pager_audio_status());
         }
 #endif

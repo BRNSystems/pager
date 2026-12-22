@@ -32,6 +32,47 @@ about 300–3000 Hz, which is why 8 kHz IMA-ADPCM (4 bit, 32 kbit/s) is used
 everywhere. MP3/AAC would add CPU load for no audible gain at this
 bandwidth, so the phone decodes those formats and sends ADPCM.
 
+## Audio modes (`AUDIO MODE NFM|WIDE|WFM`)
+
+| Mode | Stream rate | Deviation | Channel | Audio | PDM / CC1101 rate | Jitter ring | Listen on |
+|---|---|---|---|---|---|---|---|
+| `NFM` (default) | 8 kHz | ±2.5 kHz | 12.5 kHz | ~3 kHz | 500 kHz / 250 kBd | 4 KB (512 ms) | any handheld |
+| `WIDE` | 16 kHz | ±5 kHz | 25 kHz | ~6 kHz | 500 kHz / 250 kBd | 8 KB (512 ms) | SDR, wide-filter radios |
+| `WFM` | 32 kHz | ±75 kHz | ~180 kHz | ~15 kHz | 1 MHz / 500 kBd | 16 KB (512 ms)* | SDR in WFM mode |
+
+\* If 16 KB doesn't fit in the heap next to BLE, the ring halves to 8 KB (256 ms).
+
+- `AUDIO MODE` also sets the deviation to the mode's default. `AUDIO DEV`
+  still overrides it, up to 100 kHz.
+- Files play at their own rate (4–32 kHz). Anything outside that range is
+  refused instead of playing at the wrong pitch.
+- **WFM is for amateur-licence or shielded-bench use only.** Every WFM
+  transmission triggers the regulatory warning. WIDE fits the 25 kHz SRD
+  voice channel. Raising the deviation so the channel goes past 25 kHz also
+  warns.
+- The audio timer now runs at 8 MHz. Before, at 1 MHz, 16 kHz played at
+  16.13 kHz (0.8 % fast).
+
+### Streaming / upload link
+
+- **Fast link:** for streams, uploads and RX the pager asks for a 7.5–15 ms
+  connection interval, 2M PHY, 251-byte packets and MTU 247. It drops back
+  to 30–50 ms afterwards. `AUDIO STATUS` prints
+  `AUDIO MODE=… RATE=… LINK ITVL x.xxMS PHY 2M MTU 247 FAST`.
+- **Stream start:** the phone sends audio only after `OK AUDIO STREAM IMA4
+  <rate>`, so the start of a stream (or a walkie press) isn't lost.
+- **Buffer reports:** while streaming, the pager reports its jitter buffer
+  4 times a second as `AUDIO FILL <ms> UR<underruns>` (BLE only, not echoed
+  on the serial console).
+  - Song streams adjust their lead to keep the buffer near 250 ms.
+  - Mic streams drop a frame when the buffer creeps past 500 ms, which
+    cancels clock drift between the phone and the pager.
+- **Underruns:** an underrun fades out instead of clicking, and the next
+  refill target grows by 50 ms (200 ms at first, 400 ms at most).
+- **Upload:** 8 KB window, an ack every 1 KB, 1 KB flash writes. Songs are
+  converted at the selected mode's rate. The app logs the measured KB/s
+  when an upload finishes.
+
 ## Legal / power
 
 | Setting | PATABLE | ≈ Power (conducted) | Typical range |
@@ -177,7 +218,8 @@ AUDIO PLAY <n|name|file|rtttl>    play a tune or a SPIFFS file; unkeys at the en
 AUDIO STREAM                      key up and play the phone's ADPCM stream
 AUDIO RX [MHz]                    clipped-audio receive → audio-out notifications
 AUDIO FREQ <MHz>                  music/walkie frequency (default 434.500, SK/EU voice band 45c)
-AUDIO DEV <1600-20000>            peak deviation; 2500 = 12.5 kHz NFM, 5000 = 25 kHz
+AUDIO MODE NFM|WIDE|WFM           8/16/32 kHz stream, sets default deviation
+AUDIO DEV <1600-100000>           peak deviation; 2500 = 12.5 kHz NFM, 5000 = 25 kHz, 75000 = WFM
 AUDIO PWR LOW|MID|HIGH
 AUDIO CTCSS <67.0-254.1>|OFF      sub-audible tone so tone-squelched radios open
 AUDIO UPLOAD <name> <bytes>       binary upload (see above)

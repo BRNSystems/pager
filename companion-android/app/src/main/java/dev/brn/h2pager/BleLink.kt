@@ -213,7 +213,7 @@ class BleLink(
                     onLog("Link up, discovering services…")
                     // Some phones never answer the MTU request; discover anyway after 2 s.
                     discoveryStarted = false
-                    if (!g.requestMtu(185)) startDiscovery(g)
+                    if (!g.requestMtu(247)) startDiscovery(g)
                     else mainHandler.postDelayed({ startDiscovery(g) }, 2000)
                 }
                 BluetoothProfile.STATE_DISCONNECTED -> {

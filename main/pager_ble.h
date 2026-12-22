@@ -52,3 +52,8 @@ void pager_ble_set_audio_sink(pager_ble_audio_sink_t sink);
  * false) instead of blocking when the controller is backed up. */
 bool pager_ble_send_audio(const uint8_t *data, size_t len);
 uint16_t pager_ble_mtu(void);
+/* Streaming/upload: ask for a 7.5-15 ms interval, 2M PHY and 251-byte
+ * packets; off = relaxed 30-50 ms (saves power). Safe to call any time. */
+void pager_ble_set_fast(bool fast);
+/* "ITVL 11.25MS PHY 2M MTU 247" for STATUS lines. */
+const char *pager_ble_link_info(void);

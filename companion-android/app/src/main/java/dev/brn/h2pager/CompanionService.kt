@@ -89,6 +89,7 @@ class CompanionService : Service() {
     private lateinit var locationManager: LocationManager
     private val locationListener = object : LocationListener {
         override fun onLocationChanged(location: Location) {
+            if (tx.isRunning || upState == 1 || upState == 2) return   // don't stall audio for GPS
             link.send("GPS ${location.latitude} ${location.longitude} ${System.currentTimeMillis() / 1000L}")
         }
     }
@@ -107,7 +108,7 @@ class CompanionService : Service() {
                 broadcast(KIND_CONNECTED, "", it)
                 if (it) startLocationUpdates()
             },
-            onLine = { uploadLine(it); persistAndBroadcast(it) },
+            onLine = { if (audioLine(it)) { uploadLine(it); persistAndBroadcast(it) } },
             audioInUuid = MainActivity.AUDIO_IN_UUID,
             audioOutUuid = MainActivity.AUDIO_OUT_UUID,
             onAudio = { rxPlayer.feed(it) },
@@ -173,14 +174,15 @@ class CompanionService : Service() {
                 walkie = false
                 finishRx()
                 link.setHighPriority(true)
+                tx.disarm()
                 link.send(if (mode == "mic") "AUDIO STREAM VOICE" else "AUDIO STREAM")
                 if (mode == "mic") {
                     if (!micGranted()) { broadcast(KIND_LOG, "Microphone permission is not granted."); return }
                     promoteForMic()
-                    tx.startMic(recordTo = if (record) newRecording(this, "mic_tx") else null)
+                    tx.startMic(recordTo = if (record) newRecording(this, "mic_tx") else null, rate = audioRate())
                 } else {
                     val uri = intent.getStringExtra(EXTRA_URI)?.let(android.net.Uri::parse) ?: return
-                    tx.startFile(uri)
+                    tx.startFile(uri, audioRate())
                 }
             }
             "upload" -> {
@@ -206,8 +208,9 @@ class CompanionService : Service() {
                 main.removeCallbacks(walkieBackToRx)
                 finishRx()
                 promoteForMic()
+                tx.disarm()
                 link.send("AUDIO STREAM VOICE")
-                tx.startMic(recordTo = if (walkieRecord) newRecording(this, "walkie_tx") else null)
+                tx.startMic(recordTo = if (walkieRecord) newRecording(this, "walkie_tx") else null, rate = audioRate())
             }
             "ptt_up" -> {
                 if (!walkie) return
@@ -230,9 +233,36 @@ class CompanionService : Service() {
     @Volatile private var upAcked = 0L
     @Volatile private var upState = 0      // 0 idle, 1 waiting READY, 2 sending, 3 done/failed
 
+    /** Selected audio mode's stream rate (set by Music → Apply / AUDIO MODE replies). */
+    private fun audioRate() = getSharedPreferences(PREFS, MODE_PRIVATE).getInt("audio_rate", 8000)
+    private val MODE_RE = Regex("""^(?:OK )?AUDIO MODE[ =](NFM|WIDE|WFM)(?: (\d+)|\b)""")
+
+    /** Audio control lines; false = consumed here (not logged: FILL is 4/s). */
+    private fun audioLine(line: String): Boolean {
+        when {
+            line.startsWith("AUDIO FILL ") -> {
+                line.removePrefix("AUDIO FILL ").substringBefore(' ').toIntOrNull()?.let { tx.onFill(it) }
+                return false
+            }
+            line.startsWith("OK AUDIO STREAM IMA4 ") ->
+                line.substringAfterLast(' ').toIntOrNull()?.let { tx.arm(it) }
+            line.startsWith("ERR AUDIO") -> tx.disarm()
+        }
+        MODE_RE.find(line)?.let { m ->
+            val r = m.groupValues[2].toIntOrNull() ?: when (m.groupValues[1]) { "WIDE" -> 16000; "WFM" -> 32000; else -> 8000 }
+            getSharedPreferences(PREFS, MODE_PRIVATE).edit().putInt("audio_rate", r).apply()
+        }
+        return true
+    }
+
+    @Volatile private var upWindow = 4096
+
     private fun uploadLine(line: String) {
         when {
-            line.startsWith("OK UPLOAD READY") -> upState = 2
+            line.startsWith("OK UPLOAD READY") -> {
+                upWindow = line.substringAfter("WINDOW ", "").trim().toIntOrNull() ?: 4096
+                upState = 2
+            }
             line.startsWith("UPLOAD ") -> line.substringAfter(' ').toLongOrNull()?.let { upAcked = it }
             line.startsWith("OK UPLOADED") || line.startsWith("ERR UPLOAD") || line.startsWith("ERR NO SPACE") ->
                 upState = 3
@@ -243,19 +273,21 @@ class CompanionService : Service() {
         if (upState == 1 || upState == 2) { broadcast(KIND_LOG, "Upload already running."); return }
         Thread({
             try {
-                broadcast(KIND_LOG, "Converting to 8 kHz IMA-ADPCM…")
-                val wav = convertToImaWav(applicationContext, uri)
-                broadcast(KIND_LOG, "Uploading $name (${wav.size / 1024} KB, ~${wav.size / 4056} s of audio)…")
+                val rate = audioRate()
+                broadcast(KIND_LOG, "Converting to ${rate / 1000} kHz IMA-ADPCM…")
+                val wav = convertToImaWav(applicationContext, uri, rate)
+                broadcast(KIND_LOG, "Uploading $name (${wav.size / 1024} KB, ~${wav.size / (rate / 2 + rate / 64)} s of audio)…")
+                val t0 = System.currentTimeMillis()
                 upAcked = 0; upState = 1
                 main.post { link.setHighPriority(true) }
                 sendMain("AUDIO UPLOAD $name ${wav.size}")
                 var waited = 0
                 while (upState == 1 && waited < 5000) { Thread.sleep(20); waited += 20 }
                 if (upState != 2) { broadcast(KIND_LOG, "Pager did not accept the upload."); upState = 0; return@Thread }
-                val chunk = (link.mtu - 3).coerceIn(20, 240)
+                val chunk = (link.mtu - 3).coerceIn(20, 244)
                 var off = 0; var lastPct = -1
                 while (off < wav.size && upState == 2) {
-                    if (off - upAcked >= 4096) { Thread.sleep(5); continue }   // pager window
+                    if (off - upAcked >= upWindow) { Thread.sleep(2); continue }   // pager window
                     val n = minOf(chunk, wav.size - off)
                     link.sendAudio(wav.copyOfRange(off, off + n), lossy = false)
                     off += n
@@ -264,6 +296,8 @@ class CompanionService : Service() {
                 }
                 var w = 0
                 while (upState == 2 && w < 10_000) { Thread.sleep(20); w += 20 }
+                val secs = (System.currentTimeMillis() - t0) / 1000.0
+                if (secs > 0) broadcast(KIND_LOG, "Upload took %.1f s (%.1f KB/s)".format(secs, wav.size / 1024.0 / secs))
             } catch (e: Exception) {
                 broadcast(KIND_LOG, "Upload failed: ${e.message}")
                 sendMain("AUDIO UPLOAD_ABORT")

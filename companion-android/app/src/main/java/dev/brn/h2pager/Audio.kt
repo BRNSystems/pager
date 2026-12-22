@@ -84,10 +84,37 @@ class AudioTxStreamer(
     private var thread: Thread? = null
     val isRunning get() = running
 
+    /** Stream sample rate: 8000 NFM, 16000 WIDE, 32000 WFM (matches AUDIO MODE). */
+    @Volatile var rate = 8000
+    /** Frames go out only after the pager answered "OK AUDIO STREAM" (it
+     *  drops anything that arrives before its transmitter is up). */
+    @Volatile private var armed = false
+    @Volatile private var leadMs = 300
+    @Volatile private var dropFrames = 0
+    @Volatile private var pacing = false
+
     /** [send] false = record only (no TX); [recordTo] = also save a WAV. */
-    fun startMic(send: Boolean = true, recordTo: java.io.File? = null) =
-        start("mic") { mic(send, recordTo) }
-    fun startFile(uri: Uri) = start("file") { file(uri) }
+    fun startMic(send: Boolean = true, recordTo: java.io.File? = null, rate: Int = 8000) {
+        this.rate = rate; armed = !send; start("mic") { mic(send, recordTo) }
+    }
+    fun startFile(uri: Uri, rate: Int = 8000) { this.rate = rate; armed = false; start("file") { file(uri) } }
+
+    /** Pager accepted the stream at [pagerRate] Hz. */
+    fun arm(pagerRate: Int) {
+        if (pagerRate != rate) onLog("Pager streams at $pagerRate Hz but the phone encodes $rate Hz: press Apply in Music settings.")
+        t0 = System.nanoTime(); sentSamples = 0; leadMs = 300; armed = true
+    }
+    fun disarm() { armed = false }
+
+    /** "AUDIO FILL <ms>" from the pager, 4x a second: keep its buffer near
+     *  250 ms (file: lead the clock more/less; mic: drop a frame if it
+     *  creeps up because the two clocks differ). */
+    fun onFill(ms: Int) {
+        if (pacing) {
+            if (ms < 150) leadMs = min(800, leadMs + 30)
+            else if (ms > 400) leadMs = max(120, leadMs - 30)
+        } else if (ms > 500) dropFrames = 1
+    }
 
     fun stop() {
         running = false
@@ -113,23 +140,29 @@ class AudioTxStreamer(
 
     private fun resetPacing() { pendingLen = 0; sentSamples = 0; t0 = System.nanoTime() }
 
-    /** Queue 8 kHz samples; emits whole frames. [pace] throttles file playback
-     *  to real time plus ~300 ms lead (the pager buffers 512 ms). */
+    /** Queue samples at [rate]; emits whole frames. [pace] throttles file
+     *  playback to real time plus an adaptive lead (see [onFill]). */
     private fun push(samples: ShortArray, n: Int, pace: Boolean) {
+        pacing = pace
+        if (!armed) {
+            if (!pace) return                       // mic: nothing to keep yet
+            while (running && !armed) Thread.sleep(10)
+        }
         if (pendingLen + n > pending.size) pending = pending.copyOf(max(pending.size * 2, pendingLen + n))
         System.arraycopy(samples, 0, pending, pendingLen, n)
         pendingLen += n
-        val data = min(max(frameBytes() - 4, 16), 176)
+        val data = min(max(frameBytes() - 4, 16), 240)
         val per = 1 + 2 * data
         var off = 0
         while (running && pendingLen - off >= per) {
             if (pace) {
                 while (running) {
-                    val playedSamples = (System.nanoTime() - t0) / 125_000L   // 8 kHz
-                    if (sentSamples - playedSamples < 2400) break
-                    Thread.sleep(5)
+                    val playedSamples = (System.nanoTime() - t0) * rate / 1_000_000_000L
+                    if (sentSamples - playedSamples < leadMs.toLong() * rate / 1000) break
+                    Thread.sleep(3)
                 }
             }
+            if (dropFrames > 0) { dropFrames--; off += per; continue }   // clock-drift trim
             sendFrame(enc.encodeFrame(pending, off, data))
             sentSamples += per
             off += per
@@ -141,20 +174,27 @@ class AudioTxStreamer(
     // ── mic ─────────────────────────────────────────────────────────────
     @SuppressLint("MissingPermission")
     private fun mic(send: Boolean, recordTo: java.io.File?) {
-        val min = AudioRecord.getMinBufferSize(8000, AudioFormat.CHANNEL_IN_MONO, AudioFormat.ENCODING_PCM_16BIT)
-        val rec = AudioRecord(MediaRecorder.AudioSource.VOICE_COMMUNICATION, 8000,
+        // 8/16 kHz straight from the voice path (echo/noise suppression);
+        // 32 kHz (WFM) records 48 kHz from the plain mic and resamples.
+        val capRate = if (rate <= 16000) rate else 48000
+        val source = if (rate <= 16000) MediaRecorder.AudioSource.VOICE_COMMUNICATION else MediaRecorder.AudioSource.MIC
+        val min = AudioRecord.getMinBufferSize(capRate, AudioFormat.CHANNEL_IN_MONO, AudioFormat.ENCODING_PCM_16BIT)
+        val rec = AudioRecord(source, capRate,
             AudioFormat.CHANNEL_IN_MONO, AudioFormat.ENCODING_PCM_16BIT, max(min, 4096))
-        val buf = ShortArray(512)
+        val rs = if (capRate != rate) Resampler(rate) else null
+        val buf = ShortArray(if (capRate > 16000) 1024 else 512)
         resetPacing()
-        val wav = recordTo?.let { WavWriter(it, 8000) }
+        val wav = recordTo?.let { WavWriter(it, rate) }
         rec.startRecording()
-        onLog(if (send) "Mic → pager streaming (8 kHz ADPCM)" else "Recording mic…")
+        onLog(if (send) "Mic → pager streaming (${rate / 1000} kHz ADPCM)" else "Recording mic…")
         try {
             while (running) {
                 val n = rec.read(buf, 0, buf.size)
                 if (n > 0) {
-                    wav?.write(buf, n)
-                    if (send) push(buf, n, pace = false)
+                    val out = rs?.process(buf.copyOf(n), capRate) ?: buf
+                    val m = if (rs != null) out.size else n
+                    wav?.write(out, m)
+                    if (send) push(out, m, pace = false)
                 }
             }
         } finally {
@@ -166,14 +206,17 @@ class AudioTxStreamer(
     // ── file (anything MediaCodec decodes) ──────────────────────────────
     private fun file(uri: Uri) {
         resetPacing()
-        onLog("File → pager streaming (8 kHz ADPCM)")
-        decodeTo8k(context, uri, { running }) { push(it, it.size, pace = true) }
+        onLog("File → pager streaming (${rate / 1000} kHz ADPCM)")
+        decodeTo(context, uri, rate, { running }) { push(it, it.size, pace = true) }
         onLog(if (running) "File stream finished" else "File stream stopped")
     }
 }
 
-/** Decode any Android-supported audio file to mono 8 kHz PCM, chunk by chunk. */
-fun decodeTo8k(context: Context, uri: Uri, keepGoing: () -> Boolean, onPcm: (ShortArray) -> Unit) {
+fun decodeTo8k(context: Context, uri: Uri, keepGoing: () -> Boolean, onPcm: (ShortArray) -> Unit) =
+    decodeTo(context, uri, 8000, keepGoing, onPcm)
+
+/** Decode any Android-supported audio file to mono PCM at [outRate], chunk by chunk. */
+fun decodeTo(context: Context, uri: Uri, outRate: Int, keepGoing: () -> Boolean, onPcm: (ShortArray) -> Unit) {
     val ex = MediaExtractor()
     ex.setDataSource(context, uri, null)
     val track = (0 until ex.trackCount).firstOrNull {
@@ -186,7 +229,7 @@ fun decodeTo8k(context: Context, uri: Uri, keepGoing: () -> Boolean, onPcm: (Sho
     codec.start()
     var rate = fmt.getInteger(MediaFormat.KEY_SAMPLE_RATE)
     var ch = fmt.getInteger(MediaFormat.KEY_CHANNEL_COUNT)
-    val rs = Resampler8k()
+    val rs = Resampler(outRate)
     val info = MediaCodec.BufferInfo()
     var inputDone = false
     try {
@@ -226,16 +269,19 @@ fun decodeTo8k(context: Context, uri: Uri, keepGoing: () -> Boolean, onPcm: (Sho
     } finally { codec.stop(); codec.release(); ex.release() }
 }
 
-/** Box-filtered linear resampler to 8 kHz (NFM passes ~3 kHz anyway). */
-private class Resampler8k {
+/** Low-passed linear resampler to [outRate] (cutoff ≈ 0.42·outRate, which
+ *  is 3.4 kHz at 8 kHz — NFM passes ~3 kHz anyway). */
+private class Resampler(private val outRate: Int) {
     private var pos = 0.0
     private var last = 0f
     private var lp = 0f
+    private var lp2 = 0f
     fun process(inp: ShortArray, rate: Int): ShortArray {
-        val step = rate / 8000.0
-        val a = (1.0 - kotlin.math.exp(-2.0 * Math.PI * 3400.0 / rate)).toFloat()
+        val step = rate.toDouble() / outRate
+        val fc = min(0.42 * outRate, 0.45 * rate)
+        val a = (1.0 - kotlin.math.exp(-2.0 * Math.PI * fc / rate)).toFloat()
         val filt = FloatArray(inp.size)
-        for (i in inp.indices) { lp += a * (inp[i] - lp); filt[i] = lp }
+        for (i in inp.indices) { lp += a * (inp[i] - lp); lp2 += a * (lp - lp2); filt[i] = lp2 }
         val out = ArrayList<Short>(inp.size / max(1, step.toInt()) + 2)
         while (pos < inp.size) {
             val i = pos.toInt(); val fr = (pos - i).toFloat()
@@ -250,15 +296,16 @@ private class Resampler8k {
     }
 }
 
-/** Whole file → 8 kHz mono IMA-ADPCM .wav (256-byte blocks), in memory.
- *  ~4 KB per second of audio; the pager's 2.6 MB SPIFFS holds ~10 min. */
-fun convertToImaWav(context: Context, uri: Uri, maxSeconds: Int = 900): ByteArray {
+/** Whole file → mono IMA-ADPCM .wav at [rate] (256-byte blocks), in memory.
+ *  ~4 KB per second at 8 kHz (the pager's 2.5 MB holds ~10 min), 8 KB/s at
+ *  16 kHz, 16 KB/s at 32 kHz. */
+fun convertToImaWav(context: Context, uri: Uri, rate: Int = 8000, maxSeconds: Int = 900): ByteArray {
     val block = 256; val data = block - 4; val per = 1 + 2 * data   // 505 samples/block
     val enc = ImaEncoder()
     val body = java.io.ByteArrayOutputStream()
     var pend = ShortArray(0)
     var total = 0L
-    decodeTo8k(context, uri, { total < maxSeconds * 8000L }) { pcm ->
+    decodeTo(context, uri, rate, { total < maxSeconds.toLong() * rate }) { pcm ->
         pend += pcm; total += pcm.size
         var off = 0
         while (pend.size - off >= per) { body.write(enc.encodeFrame(pend, off, data)); off += per }
@@ -270,7 +317,7 @@ fun convertToImaWav(context: Context, uri: Uri, maxSeconds: Int = 900): ByteArra
     val hdr = java.nio.ByteBuffer.allocate(60).order(ByteOrder.LITTLE_ENDIAN)
     hdr.put("RIFF".toByteArray()).putInt(52 + bytes.size).put("WAVE".toByteArray())
     hdr.put("fmt ".toByteArray()).putInt(20)
-        .putShort(0x11).putShort(1).putInt(8000).putInt(8000 * block / per)
+        .putShort(0x11).putShort(1).putInt(rate).putInt(rate * block / per)
         .putShort(block.toShort()).putShort(4).putShort(2).putShort(per.toShort())
     hdr.put("fact".toByteArray()).putInt(4).putInt(blocks * per)
     hdr.put("data".toByteArray()).putInt(bytes.size)

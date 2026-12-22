@@ -21,10 +21,27 @@
 
 static const char *TAG = "audio";
 
-#define AUDIO_SDM_RATE_HZ   500000U   /* PDM bit rate on GDO0 */
-#define AUDIO_DRATE_BAUD    250000U   /* CC1101 samples GDO0 at 8x this */
-#define AUDIO_RING_SIZE     4096U     /* PCM ring, power of two */
-#define AUDIO_RING_MASK     (AUDIO_RING_SIZE - 1U)
+/* Per mode: PDM bit rate on GDO0, CC1101 data rate (it samples GDO0 at 8x
+ * this), stream rate, jitter ring (power of two, 8-bit samples), audio
+ * bandwidth and pre-emphasis (tenths: y = x - k/10 * x[-1]). */
+typedef struct {
+    const char *name;
+    uint32_t sdm_hz, drate, rate, ring, dev, audio_bw;
+    int32_t pre_k;
+} mode_info_t;
+static const mode_info_t k_modes[PAGER_AUDIO_MODE_COUNT] = {
+    [PAGER_AUDIO_MODE_NFM]  = { "NFM",  500000U, 250000U,  8000U,  4096U,  2500U,  3000U, 6 },
+    [PAGER_AUDIO_MODE_WIDE] = { "WIDE", 500000U, 250000U, 16000U,  8192U,  5000U,  6000U, 6 },
+    [PAGER_AUDIO_MODE_WFM]  = { "WFM", 1000000U, 500000U, 32000U, 16384U, 75000U, 15000U, 5 },
+};
+/* 8 MHz divides both possible timer sources (32 MHz XTAL / 48 MHz PLL) and
+ * gives <0.05 % rate error for 8/11.025/16/22.05/32 kHz. The old 1 MHz made
+ * 16 kHz run at 16.13 kHz: wrong pitch and a slowly draining stream. */
+#define AUDIO_TIMER_HZ      8000000U
+#define AUDIO_RATE_MAX      32000U
+static uint32_t s_ring_size = 4096U, s_ring_mask = 4095U;
+#define AUDIO_RING_SIZE     s_ring_size
+#define AUDIO_RING_MASK     s_ring_mask
 #define AUDIO_TONE_AMP      110       /* of 127: leaves headroom for CTCSS */
 #define AUDIO_MAX_NOTES     256U
 
@@ -49,7 +66,12 @@ static uint8_t *s_rx_ring;                  /* RX: packed 1-bit samples (aliases
 static volatile uint32_t s_rx_wr, s_rx_rd;
 static uint32_t s_rx_acc, s_rx_bits;
 static volatile uint32_t s_underruns, s_stream_frames;
-#define AUDIO_STREAM_PREFILL 1600U          /* 200 ms at 8 kHz */
+static volatile uint32_t s_prefill;         /* samples to buffer before playing */
+static volatile int32_t s_last;             /* last sample, faded out on underrun */
+static int32_t s_pre_k = 6;
+#define AUDIO_PREFILL_MS      200U          /* first start */
+#define AUDIO_REBUFFER_STEP   50U           /* +50 ms after every underrun */
+#define AUDIO_PREFILL_MAX_MS  400U
 
 /* ---- task-side state ---- */
 static gptimer_handle_t s_timer;
@@ -78,9 +100,15 @@ static int32_t s_pre_prev;        /* pre-emphasis state */
 static const uint8_t k_saved_regs[] = { 0x02, 0x08, 0x0D, 0x0E, 0x0F, 0x10, 0x11, 0x12, 0x15, 0x22 };
 static uint8_t s_saved[sizeof(k_saved_regs)];
 
-static bool buffers_alloc(void)
+static bool buffers_alloc(uint32_t ring)
 {
-    if (!s_ring) s_ring = malloc(AUDIO_RING_SIZE);
+    if (s_ring && s_ring_size != ring) { free(s_ring); s_ring = NULL; }
+    /* Big rings may not fit next to BLE: halve until one does (>= 4 KB). */
+    while (!s_ring && ring >= 4096U) {
+        s_ring = malloc(ring);
+        if (!s_ring) ring /= 2U;
+    }
+    if (s_ring) { s_ring_size = ring; s_ring_mask = ring - 1U; }
     if (!s_notes) s_notes = malloc(sizeof(note_t) * AUDIO_MAX_NOTES);
     if (!s_scratch) s_scratch = malloc(AUDIO_SCRATCH_SIZE);
     s_rx_ring = (uint8_t *)s_ring;
@@ -115,16 +143,23 @@ static bool IRAM_ATTR on_sample(gptimer_handle_t timer, const gptimer_alarm_even
     }
     if (src == SRC_STREAM) {
         uint32_t fill = s_wr - s_rd;
-        if (s_buffering && fill >= AUDIO_STREAM_PREFILL)
+        if (s_buffering && fill >= s_prefill)
             s_buffering = false;
-        if (!s_buffering) {
-            if (fill) {
-                v = s_ring[s_rd & AUDIO_RING_MASK];
-                s_rd++;
-            } else {
-                s_buffering = true;          /* underrun: re-buffer */
+        if (!s_buffering && fill) {
+            v = s_ring[s_rd & AUDIO_RING_MASK];
+            s_rd++;
+            s_last = v;
+        } else {
+            if (!s_buffering) {              /* underrun: re-buffer a bit more */
+                s_buffering = true;
                 s_underruns++;
+                uint32_t step = s_rate * AUDIO_REBUFFER_STEP / 1000U;
+                uint32_t cap = s_rate * AUDIO_PREFILL_MAX_MS / 1000U;
+                if (cap > s_ring_size * 3U / 4U) cap = s_ring_size * 3U / 4U;
+                s_prefill = s_prefill + step > cap ? cap : s_prefill + step;
             }
+            s_last = (s_last * 15) / 16;     /* fade instead of a click */
+            v = s_last;
         }
     } else if ((src == SRC_TONE || src == SRC_MELODY) && s_step) {
         s_phase += s_step;
@@ -146,10 +181,10 @@ static bool IRAM_ATTR on_sample(gptimer_handle_t timer, const gptimer_alarm_even
 static void set_rate(uint32_t rate)
 {
     if (rate < 4000U) rate = 4000U;
-    if (rate > 16000U) rate = 16000U;
+    if (rate > AUDIO_RATE_MAX) rate = AUDIO_RATE_MAX;
     s_rate = rate;
     gptimer_alarm_config_t alarm = {
-        .alarm_count = 1000000U / rate,
+        .alarm_count = (AUDIO_TIMER_HZ + rate / 2U) / rate,
         .reload_count = 0,
         .flags.auto_reload_on_alarm = true,
     };
@@ -187,11 +222,14 @@ esp_err_t pager_audio_start(gpio_num_t data_gpio, const pager_audio_cfg_t *cfg)
     for (unsigned i = 0; i < 64U; i++)
         s_sine[i] = (int8_t)lrintf(127.0f * sinf((float)i * 2.0f * (float)M_PI / 64.0f));
 
-    if (!buffers_alloc()) {
+    pager_audio_mode_t mode = cfg->mode < PAGER_AUDIO_MODE_COUNT ? cfg->mode : PAGER_AUDIO_MODE_NFM;
+    if (!buffers_alloc(k_modes[mode].ring)) {
         buffers_free();
         return ESP_ERR_NO_MEM;
     }
     s_cfg = *cfg;
+    s_cfg.mode = mode;
+    s_pre_k = k_modes[mode].pre_k;
     if (s_cfg.power >= PAGER_AUDIO_PWR_COUNT) s_cfg.power = PAGER_AUDIO_PWR_LOW;
     if (!s_cfg.deviation_hz) s_cfg.deviation_hz = AUDIO_DEFAULT_DEV_HZ;
     if (!s_cfg.max_s || s_cfg.max_s > AUDIO_MAX_S) s_cfg.max_s = AUDIO_MAX_S;
@@ -204,7 +242,7 @@ esp_err_t pager_audio_start(gpio_num_t data_gpio, const pager_audio_cfg_t *cfg)
     cc_strobe(CC1101_STROBE_SIDLE);
     cc1101_set_frequency(s_cfg.freq_hz);
     cc_write(0x08, 0x32);                     /* PKTCTRL0: async serial, infinite */
-    cc1101_configure_modem(CC1101_MOD_2FSK, AUDIO_DRATE_BAUD, 812000U, s_cfg.deviation_hz);
+    cc1101_configure_modem(CC1101_MOD_2FSK, k_modes[mode].drate, 812000U, s_cfg.deviation_hz);
     cc_write(0x22, 0x10);                     /* FREND0: FSK uses PATABLE[0] */
     uint8_t pa[8] = { k_pa_values[s_cfg.power] };
     pager_cc1101_set_patable(pa);
@@ -215,7 +253,7 @@ esp_err_t pager_audio_start(gpio_num_t data_gpio, const pager_audio_cfg_t *cfg)
     sdm_config_t sc = {
         .gpio_num = data_gpio,
         .clk_src = SDM_CLK_SRC_DEFAULT,
-        .sample_rate_hz = AUDIO_SDM_RATE_HZ,
+        .sample_rate_hz = k_modes[mode].sdm_hz,
     };
     esp_err_t err = sdm_new_channel(&sc, &s_sdm);
     if (err == ESP_OK) err = sdm_channel_enable(s_sdm);
@@ -224,7 +262,7 @@ esp_err_t pager_audio_start(gpio_num_t data_gpio, const pager_audio_cfg_t *cfg)
     gptimer_config_t tc = {
         .clk_src = GPTIMER_CLK_SRC_DEFAULT,
         .direction = GPTIMER_COUNT_UP,
-        .resolution_hz = 1000000U,
+        .resolution_hz = AUDIO_TIMER_HZ,
     };
     if (err == ESP_OK) err = gptimer_new_timer(&tc, &s_timer);
     if (err == ESP_OK) {
@@ -256,8 +294,9 @@ esp_err_t pager_audio_start(gpio_num_t data_gpio, const pager_audio_cfg_t *cfg)
     s_active = true;
     s_started_us = esp_timer_get_time();
     strlcpy(s_status, "CARRIER", sizeof(s_status));
-    ESP_LOGI(TAG, "NFM TX %lu Hz dev %lu Hz pwr %s", (unsigned long)s_cfg.freq_hz,
-             (unsigned long)s_cfg.deviation_hz, k_pa_names[s_cfg.power]);
+    ESP_LOGI(TAG, "%s TX %lu Hz dev %lu Hz pwr %s ring %lu", k_modes[mode].name,
+             (unsigned long)s_cfg.freq_hz, (unsigned long)s_cfg.deviation_hz,
+             k_pa_names[s_cfg.power], (unsigned long)s_ring_size);
     return ESP_OK;
 }
 
@@ -313,7 +352,7 @@ esp_err_t pager_audio_rx_start(gpio_num_t data_gpio, uint32_t freq_hz, uint32_t 
 {
     if (!freq_hz) return ESP_ERR_INVALID_ARG;
     if (s_active) pager_audio_stop();
-    if (!buffers_alloc()) {
+    if (!buffers_alloc(4096U)) {
         buffers_free();
         return ESP_ERR_NO_MEM;
     }
@@ -335,7 +374,7 @@ esp_err_t pager_audio_rx_start(gpio_num_t data_gpio, uint32_t freq_hz, uint32_t 
     gptimer_config_t tc = {
         .clk_src = GPTIMER_CLK_SRC_DEFAULT,
         .direction = GPTIMER_COUNT_UP,
-        .resolution_hz = 1000000U,
+        .resolution_hz = AUDIO_TIMER_HZ,
     };
     esp_err_t err = gptimer_new_timer(&tc, &s_timer);
     if (err == ESP_OK) {
@@ -497,6 +536,8 @@ static bool wav_open(FILE *f, uint32_t *rate)
                        !s_file_channels || s_file_channels > 2) {
                 return false;                                  /* PCM or IMA only */
             }
+            if (*rate < 4000U || *rate > AUDIO_RATE_MAX)
+                return false;                                  /* would play at the wrong pitch */
             fseek(f, (long)(len - 16U + (len & 1U)), SEEK_CUR);
             have_fmt = true;
         } else if (!memcmp(ch, "data", 4)) {
@@ -584,7 +625,7 @@ static int32_t ima_decode(ima_state_t *st, unsigned nib)
  * at a time (file refill on the main task, or the BLE host task). */
 static inline void ring_push16(int32_t x)
 {
-    int32_t y = x - (s_pre_prev * 6) / 10;   /* pre-emphasis, ~0.6 */
+    int32_t y = x - (s_pre_prev * s_pre_k) / 10;   /* pre-emphasis */
     s_pre_prev = x;
     y = (y * 6) / 10 / 256;                  /* headroom, back to 8-bit */
     if (y > 127) y = 127;
@@ -617,7 +658,10 @@ void pager_audio_stream_begin(void)
     pager_audio_silence();
     s_pre_prev = 0;
     s_underruns = s_stream_frames = 0;
-    set_rate(8000U);
+    s_last = 0;
+    set_rate(k_modes[s_cfg.mode].rate);
+    s_prefill = s_rate * AUDIO_PREFILL_MS / 1000U;
+    if (s_prefill > s_ring_size / 2U) s_prefill = s_ring_size / 2U;
     s_buffering = true;
     s_src = SRC_STREAM;
     strlcpy(s_status, "STREAM BUFFERING", sizeof(s_status));
@@ -711,6 +755,22 @@ bool pager_audio_service(void)
 }
 
 const char *pager_audio_status(void) { return s_status; }
+
+const char *pager_audio_mode_name(pager_audio_mode_t m)
+{
+    return m < PAGER_AUDIO_MODE_COUNT ? k_modes[m].name : "?";
+}
+uint32_t pager_audio_mode_rate(pager_audio_mode_t m) { return k_modes[m < PAGER_AUDIO_MODE_COUNT ? m : 0].rate; }
+uint32_t pager_audio_mode_default_dev(pager_audio_mode_t m) { return k_modes[m < PAGER_AUDIO_MODE_COUNT ? m : 0].dev; }
+uint32_t pager_audio_mode_audio_bw(pager_audio_mode_t m) { return k_modes[m < PAGER_AUDIO_MODE_COUNT ? m : 0].audio_bw; }
+bool pager_audio_streaming(void) { return s_active && s_src == SRC_STREAM; }
+uint32_t pager_audio_rate(void) { return s_rate; }
+uint32_t pager_audio_stream_underruns(void) { return s_underruns; }
+uint32_t pager_audio_stream_fill_ms(void)
+{
+    if (!pager_audio_streaming() || !s_rate) return 0;
+    return (s_wr - s_rd) * 1000U / s_rate;
+}
 
 const char *pager_audio_power_name(pager_audio_power_t p)
 {

@@ -42,13 +42,36 @@ typedef enum {
     PAGER_AUDIO_PWR_COUNT
 } pager_audio_power_t;
 
+/* Audio modes (stream sample rate / PDM rate / pre-emphasis):
+ *  NFM  : 8 kHz,  12.5 kHz channel, +-2.5 kHz dev, ~3 kHz audio (handhelds)
+ *  WIDE : 16 kHz, 25 kHz channel,   +-5 kHz dev,   ~6 kHz audio (SDR / wide RX)
+ *  WFM  : 32 kHz, ~180 kHz wide,    +-75 kHz dev,  ~15 kHz audio, 1 MHz PDM.
+ *         Amateur / shielded-bench use only (never fits SRD). */
+typedef enum {
+    PAGER_AUDIO_MODE_NFM = 0,
+    PAGER_AUDIO_MODE_WIDE,
+    PAGER_AUDIO_MODE_WFM,
+    PAGER_AUDIO_MODE_COUNT
+} pager_audio_mode_t;
+
 typedef struct {
     uint32_t freq_hz;        /* carrier frequency                     */
     uint32_t deviation_hz;   /* peak FM deviation (2500 = 12.5 kHz NFM) */
     pager_audio_power_t power;
     uint32_t ctcss_dhz;      /* CTCSS tone in 0.1 Hz (885 = 88.5 Hz), 0 = off */
     uint32_t max_s;          /* auto-stop after this many seconds     */
+    pager_audio_mode_t mode; /* stream rate / PDM rate, see above     */
 } pager_audio_cfg_t;
+
+const char *pager_audio_mode_name(pager_audio_mode_t m);
+uint32_t pager_audio_mode_rate(pager_audio_mode_t m);      /* stream sample rate */
+uint32_t pager_audio_mode_default_dev(pager_audio_mode_t m);
+uint32_t pager_audio_mode_audio_bw(pager_audio_mode_t m);  /* top audio frequency */
+/* Stream jitter buffer: fill in ms and underrun count (for pacing). */
+uint32_t pager_audio_stream_fill_ms(void);
+uint32_t pager_audio_stream_underruns(void);
+bool pager_audio_streaming(void);
+uint32_t pager_audio_rate(void);
 
 /* Key the carrier (silent) and start the sample engine. */
 esp_err_t pager_audio_start(gpio_num_t data_gpio, const pager_audio_cfg_t *cfg);

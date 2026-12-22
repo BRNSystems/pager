@@ -94,7 +94,13 @@ internal fun MainActivity.buildMusicPanel() = panel {
 
     val mFreq = field("MHz", InputType.TYPE_CLASS_NUMBER or InputType.TYPE_NUMBER_FLAG_DECIMAL).apply { setText("434.500") }
     val pwrSpin = spin(arrayOf("LOW −20 dBm", "MID 0 dBm · 1 mW", "HIGH +10 dBm · 10 mW"))
-    val devSpin = spin(arrayOf("12.5 kHz NFM", "25 kHz wide"))
+    // NFM: handhelds. WIDE: ~6 kHz audio in a 25 kHz channel (SDR / wide RX).
+    // WFM: ~15 kHz audio, ±75 kHz — amateur licence / shielded bench only.
+    val MODES = arrayOf("NFM" to 8000, "WIDE" to 16000, "WFM" to 32000)
+    val devSpin = spin(arrayOf("NFM 8 kHz · 12.5 kHz ch", "Wide 16 kHz · 25 kHz ch", "WFM 32 kHz · ham/bench"))
+    getSharedPreferences(CompanionService.PREFS, android.content.Context.MODE_PRIVATE).getInt("audio_rate", 8000).let { r ->
+        devSpin.setSelection(MODES.indexOfFirst { it.second == r }.coerceAtLeast(0))
+    }
     val ctcssF = field("CTCSS Hz (opt.)", InputType.TYPE_CLASS_NUMBER or InputType.TYPE_NUMBER_FLAG_DECIMAL)
     addView(hrow(chip("MHz"), mFreq wt 1f, pwrSpin wt 1.2f))
     addView(hrow(devSpin wt 1f, ctcssF wt 1f))
@@ -103,7 +109,10 @@ internal fun MainActivity.buildMusicPanel() = panel {
     addView(hrow(primaryBtn("Apply") {
         val f = mFreq.str(); if (f.isNotEmpty()) send("AUDIO FREQ $f")
         send("AUDIO PWR ${arrayOf("LOW", "MID", "HIGH")[pwrSpin.selectedItemPosition]}")
-        send("AUDIO DEV ${if (devSpin.selectedItemPosition == 0) 2500 else 5000}")
+        val (mode, rate) = MODES[devSpin.selectedItemPosition]
+        getSharedPreferences(CompanionService.PREFS, android.content.Context.MODE_PRIVATE).edit().putInt("audio_rate", rate).apply()
+        send("AUDIO MODE $mode")
+        if (mode == "WFM") log("WFM is ~180 kHz wide: amateur licence or a dummy load only. Listen with an SDR in WFM mode.")
         send("AUDIO CTCSS ${ctcssF.str().ifEmpty { "OFF" }}")
     } wt 1f, btn("Status", "AUDIO STATUS") wt 1f, btn("Stop all") {
         CompanionService.audio(this@buildMusicPanel, "stop")

@@ -62,6 +62,30 @@ static uint8_t own_addr_type;
 static volatile bool active;
 static volatile bool subscribed;
 static volatile uint32_t passkey;
+static bool want_fast;
+static uint16_t link_itvl;          /* units of 1.25 ms */
+static uint8_t link_phy = 1;
+static char link_info[48];
+
+static void apply_link_params(void)
+{
+    if (conn_handle == BLE_HS_CONN_HANDLE_NONE) return;
+    struct ble_gap_upd_params p = {
+        .itvl_min = want_fast ? 6 : 24,          /* 7.5 / 30 ms */
+        .itvl_max = want_fast ? 12 : 40,         /* 15  / 50 ms */
+        .latency = 0,
+        .supervision_timeout = 400,              /* 4 s */
+        .min_ce_len = 0, .max_ce_len = 0,
+    };
+    int rc = ble_gap_update_params(conn_handle, &p);
+    if (rc != 0 && rc != BLE_HS_EALREADY)
+        ESP_LOGW(TAG, "conn param update rc=%d", rc);
+    if (want_fast) {
+        ble_gap_set_prefered_le_phy(conn_handle, BLE_GAP_LE_PHY_2M_MASK, BLE_GAP_LE_PHY_2M_MASK,
+                                    BLE_GAP_LE_PHY_CODED_ANY);
+        ble_gap_set_data_len(conn_handle, 251, 2120);
+    }
+}
 static char dev_name[BLE_NAME_MAX + 1];
 static uint32_t pin_setting = BLE_FIXED_PASSKEY;
 
@@ -183,6 +207,12 @@ static int gap_event(struct ble_gap_event *event, void *arg)
         if (event->connect.status == 0) {
             conn_handle = event->connect.conn_handle;
             ESP_LOGI(TAG, "connected");
+            {
+                struct ble_gap_conn_desc d;
+                if (ble_gap_conn_find(conn_handle, &d) == 0) link_itvl = d.conn_itvl;
+            }
+            link_phy = 1;
+            if (want_fast) apply_link_params();
 #if BLE_REQUIRE_PAIRING
             ble_gap_security_initiate(conn_handle); /* ask the phone to pair at once */
 #endif
@@ -218,6 +248,21 @@ static int gap_event(struct ble_gap_event *event, void *arg)
             ble_store_util_delete_peer(&desc.peer_id_addr);
         return BLE_GAP_REPEAT_PAIRING_RETRY;
     }
+    case BLE_GAP_EVENT_CONN_UPDATE: {
+        struct ble_gap_conn_desc d;
+        if (ble_gap_conn_find(event->conn_update.conn_handle, &d) == 0) {
+            link_itvl = d.conn_itvl;
+            ESP_LOGI(TAG, "link interval %u.%02u ms latency %u (status %d)",
+                     (unsigned)(d.conn_itvl * 125U / 100U), (unsigned)(d.conn_itvl * 125U % 100U),
+                     (unsigned)d.conn_latency, event->conn_update.status);
+        }
+        return 0;
+    }
+    case BLE_GAP_EVENT_PHY_UPDATE_COMPLETE:
+        if (event->phy_updated.status == 0) link_phy = event->phy_updated.tx_phy;
+        ESP_LOGI(TAG, "PHY %s (status %d)", link_phy == BLE_GAP_LE_PHY_2M ? "2M" :
+                 link_phy == BLE_GAP_LE_PHY_CODED ? "CODED" : "1M", event->phy_updated.status);
+        return 0;
     case BLE_GAP_EVENT_PASSKEY_ACTION:
         if (event->passkey.params.action == BLE_SM_IOACT_DISP) {
             uint32_t pin = pin_setting ? pin_setting : (esp_random() % 1000000U);
@@ -298,6 +343,23 @@ bool pager_ble_active(void) { return active; }
 bool pager_ble_connected(void) { return conn_handle != BLE_HS_CONN_HANDLE_NONE; }
 bool pager_ble_authorized(void) { return link_authorized(); }
 uint32_t pager_ble_passkey(void) { return passkey; }
+
+void pager_ble_set_fast(bool fast)
+{
+    if (fast == want_fast) return;
+    want_fast = fast;
+    apply_link_params();
+}
+
+const char *pager_ble_link_info(void)
+{
+    if (conn_handle == BLE_HS_CONN_HANDLE_NONE) return "NO LINK";
+    snprintf(link_info, sizeof(link_info), "ITVL %u.%02uMS PHY %s MTU %u%s",
+             (unsigned)(link_itvl * 125U / 100U), (unsigned)(link_itvl * 125U % 100U),
+             link_phy == 2 ? "2M" : link_phy == 3 ? "CODED" : "1M",
+             (unsigned)pager_ble_mtu(), want_fast ? " FAST" : "");
+    return link_info;
+}
 
 void pager_ble_set_name(const char *name)
 {
@@ -426,9 +488,9 @@ void pager_ble_send(const char *text)
      * is two-way (and replies are visible in idf.py monitor even when no phone
      * is subscribed). Skipped while the binary rfcat bridge owns the link. */
 #if RFCAT_ENABLE && BLE_ALLOW_RFCAT
-    if (text && !pager_rfcat_active())
+    if (text && !pager_rfcat_active() && strncmp(text, "AUDIO FILL ", 11))
 #else
-    if (text)
+    if (text && strncmp(text, "AUDIO FILL ", 11))   /* 4/s pacing chatter: BLE only */
 #endif
     {
         for (const char *l = text; *l;) {
@@ -504,6 +566,8 @@ void pager_ble_set_name(const char *name) { (void)name; }
 const char *pager_ble_name(void) { return BLE_DEVICE_NAME; }
 void pager_ble_set_pin(uint32_t pin) { (void)pin; }
 uint32_t pager_ble_pin_setting(void) { return 0; }
+void pager_ble_set_fast(bool fast) { (void)fast; }
+const char *pager_ble_link_info(void) { return "NO BLE"; }
 bool pager_ble_next_command(char *out, size_t out_len) { (void)out; (void)out_len; return false; }
 void pager_ble_send(const char *text) { (void)text; }
 void pager_ble_printf(const char *fmt, ...) { (void)fmt; }

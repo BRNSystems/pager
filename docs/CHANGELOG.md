@@ -3,6 +3,42 @@
 Notable behaviour changes. Hardware/MCU/radio sourcing research lives in
 `docs/HARDWARE_RESEARCH.md`.
 
+## Audio modes, faster BLE, headless pairing, multiple pagers
+
+### Firmware
+- **Audio modes** `AUDIO MODE NFM|WIDE|WFM`: 8 / 16 / 32 kHz streams.
+  WIDE is ±5 kHz in a 25 kHz channel. WFM is ±75 kHz with 1 MHz PDM,
+  amateur or bench use only, and always warns. Jitter ring per mode
+  (4/8/16 KB, falls back to a smaller one if the heap is short). The MODE
+  row on the MUSIC screen switches modes.
+- **Timer fix:** the audio timer now runs at 8 MHz instead of 1 MHz.
+  16 kHz used to run 0.8 % fast, giving the wrong pitch and a slowly
+  draining stream. Files outside 4–32 kHz are refused.
+- **Stream robustness:** underruns fade out instead of clicking, with an
+  adaptive refill (200 → 400 ms). `AUDIO FILL <ms> UR<n>` is sent 4×/s for
+  phone-side pacing.
+- **Fast BLE link** during stream, upload and RX: 7.5–15 ms interval, 2M
+  PHY, 251-byte packets, MTU 247. `AUDIO STATUS` shows the negotiated link.
+- **Upload:** 8 KB window, 1 KB acks, 1 KB flash writes.
+- **SRD check** knows the modes (WFM, channels over 25 kHz).
+- **Headless pairing:** the PIN is also printed on the USB console.
+  `PIN <n>|RANDOM` sets a fixed or random PIN (NVS).
+- **`NAME [text|DEFAULT]`:** renames the advertised device (NVS). The
+  default name has a MAC suffix so several pagers can coexist.
+- USB-Serial/JTAG is the primary console with its driver installed, so the
+  serial command console works in both directions.
+
+### Android app
+- Mode selector (NFM / Wide / WFM). Mic, songs and uploads use the
+  selected rate (32 kHz mic is recorded at 48 kHz and resampled).
+- Streams start only after the pager's OK. Pacing follows the pager's
+  buffer reports. Clock drift is trimmed on mic streams.
+- Larger frames (MTU 247). Upload uses the pager's window and reports
+  KB/s. GPS updates pause while streaming or uploading.
+- Remembers the chosen pager and shows a picker when several are in range.
+  Tools → This Pager has rename, PIN and switch pager.
+- Regulatory warning dialog with "Transmit anyway".
+
 ## Music mode, walkie-talkie, streamlined UI
 
 ### Firmware

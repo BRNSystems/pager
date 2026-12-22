@@ -212,7 +212,7 @@
 #define BLE_CMD_QUEUE_DEPTH 16U       /* writes arriving while a long RF command blocks the main loop; 4 dropped them */
 #endif
 #ifndef BLE_PREFERRED_MTU
-#define BLE_PREFERRED_MTU   185           /* also set CONFIG_BT_NIMBLE_ATT_PREFERRED_MTU */
+#define BLE_PREFERRED_MTU   247           /* also set CONFIG_BT_NIMBLE_ATT_PREFERRED_MTU */
 #endif
 
 /* --------------------- RF raw capture/replay (OOK) -------------------- */
