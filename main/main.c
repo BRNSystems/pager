@@ -985,7 +985,12 @@ static void ui_draw_menu(void)
     const char *ble_item = !pager_ble_supported() ? "BLE: NOT BUILT" :
         !pager_ble_active() ? "BLE: OFF" :
         pager_ble_authorized() ? "BLE: PHONE LINKED" :
-        pager_ble_connected() ? "BLE: PAIRING" : "BLE: ON (ADV)";
+        pager_ble_connected() ? "BLE: PAIRING" : NULL;
+    char ble_adv_item[28];
+    if (!ble_item) {   /* advertising: show which name to pick on the phone */
+        snprintf(ble_adv_item, sizeof(ble_adv_item), "BLE %s", pager_ble_name());
+        ble_item = ble_adv_item;
+    }
     char mode_item[24];
     snprintf(mode_item, sizeof(mode_item), "MODE: %s",
              cc1101_preset_count() ? cc1101_preset_name(rf_preset_index) : "-");
@@ -3819,6 +3824,7 @@ static void ble_handle_command(char *line)
                        "SEND <ric> <text>\n"
                        "FREQ <MHz> | MYRIC <ric> | FILTER ALL|MY | CLEAR\n"
                        "SLEEP ON|OFF\n"
+                       "NAME [text|DEFAULT] | PIN [123456|RANDOM]\n"
                        "RFPRESET [name]\n"
                        "RFFAN START|STOP|STATUS [center_MHz] [step_kHz] [BLE]\n"
 #if RF_RAW_ENABLE && BLE_ALLOW_RF_RAW
@@ -5687,6 +5693,48 @@ static void ble_handle_command(char *line)
         }
 #undef AUDIO_TX_FAIL
 #endif /* AUDIO_ENABLE && BLE_ALLOW_AUDIO */
+    } else if (!strcmp(line, "NAME")) {
+        /* NAME            -> current advertised name
+         * NAME <text>     -> rename (1-20 printable chars), saved in NVS
+         * NAME DEFAULT    -> back to "H2 Pager XXXX" */
+        if (!args || !*args) {
+            pager_ble_printf("NAME %s\n", pager_ble_name());
+            return;
+        }
+        bool def = !strcasecmp(args, "DEFAULT");
+        size_t n = strlen(args);
+        bool ok = def || (n <= BLE_NAME_MAX);
+        for (size_t i = 0; ok && !def && i < n; i++)
+            ok = args[i] >= 0x20 && args[i] < 0x7F;
+        if (!ok) { pager_ble_printf("ERR USAGE: NAME <1-%u printable chars>|DEFAULT\n", BLE_NAME_MAX); return; }
+        pager_ble_set_name(def ? NULL : args);
+        if (history_nvs_ready) {
+            if (def) nvs_erase_key(history_nvs, "ble_name");
+            else nvs_set_str(history_nvs, "ble_name", args);
+            nvs_commit(history_nvs);
+        }
+        pager_ble_printf("OK NAME %s (phone sees it after reconnecting)\n", pager_ble_name());
+    } else if (!strcmp(line, "PIN")) {
+        /* PIN             -> RANDOM or FIXED
+         * PIN <1-999999>  -> fixed pairing PIN for display-less use (NVS)
+         * PIN RANDOM      -> new random PIN each pairing (OLED + console) */
+        if (!args || !*args) {
+            uint32_t p = pager_ble_pin_setting();
+            if (p) pager_ble_printf("PIN FIXED %06lu\n", (unsigned long)p);
+            else pager_ble_send("PIN RANDOM (shown on OLED + USB console when pairing)\n");
+            return;
+        }
+        uint32_t p = 0;
+        if (strcasecmp(args, "RANDOM") && (!parse_u32(args, 999999U, &p) || !p)) {
+            pager_ble_send("ERR USAGE: PIN <1-999999>|RANDOM\n"); return;
+        }
+        pager_ble_set_pin(p);
+        if (history_nvs_ready) {
+            if (p) nvs_set_u32(history_nvs, "ble_pin", p); else nvs_erase_key(history_nvs, "ble_pin");
+            nvs_commit(history_nvs);
+        }
+        if (p) pager_ble_printf("OK PIN FIXED %06lu (new pairings only)\n", (unsigned long)p);
+        else pager_ble_send("OK PIN RANDOM\n");
     } else if (!strcmp(line, "SLEEP")) {
         if (args && !strcasecmp(args, "ON")) {
             light_sleep_enabled = true;
@@ -6009,6 +6057,13 @@ void app_main(void)
 #if AUDIO_ENABLE
     pager_ble_set_audio_sink(ble_audio_sink);
 #endif
+    {   /* NAME / PIN set from the phone or the serial console survive reboots */
+        char nm[BLE_NAME_MAX + 1]; size_t nl = sizeof(nm); uint32_t pin;
+        if (history_nvs_ready && nvs_get_str(history_nvs, "ble_name", nm, &nl) == ESP_OK)
+            pager_ble_set_name(nm);
+        if (history_nvs_ready && nvs_get_u32(history_nvs, "ble_pin", &pin) == ESP_OK)
+            pager_ble_set_pin(pin);
+    }
     if (ble_enabled && pager_ble_start() != ESP_OK)
         ble_enabled = false;
 

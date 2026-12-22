@@ -583,6 +583,28 @@ internal fun MainActivity.buildCapturePanel() = panel {
 // ── Tools (scanner / FA / presets / files / scripts) ──────────────────
 @SuppressLint("SetTextI18n")
 internal fun MainActivity.buildToolsPanel() = panel {
+    addView(sectionLabel("This Pager (name · PIN · switch)"))
+    addView(TextView(this@buildToolsPanel).apply {
+        text = "Give each pager its own name so several can share a room; the app remembers " +
+            "the one you picked (long-press the title bar to switch). Without a display, set a " +
+            "fixed PIN here, or read the random one from the USB serial console when pairing."
+        setTextColor(Color.parseColor("#8b949e")); textSize = 11f
+    })
+    nameField = field("Pager name (max 20)", InputType.TYPE_CLASS_TEXT)
+    addView(hrow(nameField wt 2f, primaryBtn("Rename") {
+        val n = nameField.str()
+        if (n.isEmpty() || n.length > 20) log("Name: 1-20 characters") else send("NAME $n")
+    } wt 1f, btn("Default") { nameField.setText(""); send("NAME DEFAULT") } wt 1f))
+    val pinField = field("Fixed PIN (6 digits)", InputType.TYPE_CLASS_NUMBER)
+    addView(hrow(pinField wt 2f, btn("Set PIN") {
+        val p = pinField.str()
+        if (!Regex("""\d{1,6}""").matches(p) || p.toInt() == 0) log("PIN: 1-999999") else send("PIN $p")
+    } wt 1f, btn("Random") { send("PIN RANDOM") } wt 1f))
+    pinInfo = TextView(this@buildToolsPanel).apply {
+        text = "Pairing PIN: ?"; setTextColor(Color.parseColor("#8b949e")); textSize = 11f
+    }
+    addView(pinInfo)
+    addView(hrow(btn("Switch pager…") { switchPager() } wt 1f))
     addView(sectionLabel("Frequency Scanner"))
     val SCAN_LABELS = arrayOf("433–434 MHz","315–316 MHz","868–869 MHz","915–916 MHz","315–928 MHz")
     val SCAN_ARGS   = arrayOf("433.0 434.0 50","315.0 316.0 50","868.0 869.0 50",

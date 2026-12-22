@@ -79,6 +79,8 @@ class MainActivity : AppCompatActivity() {
     // ── UI refs ────────────────────────────────────────────────────────────
     internal lateinit var statusDot: View
     internal lateinit var statusLabel: TextView
+    internal lateinit var nameField: EditText
+    internal lateinit var pinInfo: TextView
     internal lateinit var connectBtn: Button
     internal lateinit var logView: TextView
     internal lateinit var logScroll: ScrollView
@@ -135,6 +137,7 @@ class MainActivity : AppCompatActivity() {
                 "log" -> intent.getStringExtra(CompanionService.EXTRA_TEXT)?.let(::log)
                 "line" -> intent.getStringExtra(CompanionService.EXTRA_TEXT)?.let(::handleLine)
                 "connected" -> setConnected(intent.getBooleanExtra(CompanionService.EXTRA_CONNECTED, false))
+                CompanionService.KIND_DEVICES -> intent.getStringExtra(CompanionService.EXTRA_TEXT)?.let(::showPagerPicker)
             }
         }
     }
@@ -195,7 +198,8 @@ class MainActivity : AppCompatActivity() {
             background = circle(Color.parseColor("#f85149"))
         }
         statusLabel = TextView(this).apply {
-            text = "H2 Pager  ·  disconnected"
+            text = "${pagerName()}  ·  disconnected"
+            setOnLongClickListener { switchPager(); true }   // long-press = switch pager
             setTextColor(Color.parseColor("#c9d1d9")); textSize = 14f; typeface = Typeface.DEFAULT_BOLD
             layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
         }
@@ -548,7 +552,18 @@ class MainActivity : AppCompatActivity() {
             .show()
     }
 
+    private val NAME_RE = Regex("""^(?:OK )?NAME (.+?)(?: \(phone sees.*)?$""")
+
     private fun handleLine(line: String) {
+        NAME_RE.find(line)?.let { m ->
+            val n = m.groupValues[1]
+            svcPrefs.edit().putString(CompanionService.PREF_NAME, n).apply()
+            updateStatusLabel()
+            runOnUiThread { if (::nameField.isInitialized && nameField.str().isEmpty()) nameField.setText(n) }
+        }
+        if (line.startsWith("PIN ") || line.startsWith("OK PIN ")) runOnUiThread {
+            if (::pinInfo.isInitialized) pinInfo.text = "Pairing PIN: " + line.removePrefix("OK ").removePrefix("PIN ")
+        }
         REG_RE.find(line)?.let { m -> showRegWarning(m.groupValues[1], m.groupValues[2]); log(line); return }
         // ── Replies shown where the user expects them (and filling fields) ──
         if (collectingRics) RICS_RE.matchEntire(line)?.let { m ->
@@ -779,8 +794,42 @@ class MainActivity : AppCompatActivity() {
     // Connection
     // ======================================================================
 
+    private val svcPrefs get() = getSharedPreferences(CompanionService.PREFS, MODE_PRIVATE)
+    internal fun pagerName() = svcPrefs.getString(CompanionService.PREF_NAME, null) ?: "H2 Pager"
+    private var linkUp = false
+
+    private fun updateStatusLabel() = runOnUiThread {
+        statusLabel.text = "${pagerName()}  ·  ${if (linkUp) "connected" else "disconnected"}"
+    }
+
+    /** Several pagers in range: let the user choose (and remember) one. */
+    private var pickerOpen = false
+    private fun showPagerPicker(list: String) = runOnUiThread {
+        val entries = list.lines().filter { it.isNotBlank() }.map { it.split("|") }
+        if (entries.isEmpty() || pickerOpen) return@runOnUiThread
+        pickerOpen = true
+        val labels = entries.map { e -> "${e.getOrElse(1) { e[0] }}   (${e[0].takeLast(5)}, ${e.getOrElse(2) { "?" }} dBm)" }
+        android.app.AlertDialog.Builder(this)
+            .setTitle("Which pager?")
+            .setItems(labels.toTypedArray()) { _, i ->
+                val e = entries[i]
+                CompanionService.select(this, e[0], e.getOrElse(1) { e[0] })
+                autoHandler.postDelayed({ updateStatusLabel() }, 200)
+            }
+            .setNegativeButton("Cancel", null)
+            .setOnDismissListener { pickerOpen = false }
+            .show()
+    }
+
+    /** Forget the saved pager and scan again (picker appears if several). */
+    internal fun switchPager() {
+        CompanionService.select(this, null)
+        autoHandler.postDelayed({ updateStatusLabel() }, 200)
+    }
+
     private fun setConnected(on: Boolean) = runOnUiThread {
-        statusLabel.text = if (on) "H2 Pager  ·  connected" else "H2 Pager  ·  disconnected"
+        linkUp = on
+        updateStatusLabel()
         (statusDot.background as? GradientDrawable)?.setColor(
             Color.parseColor(if (on) "#3fb950" else "#f85149"))
         connectBtn.text = if (on) "Disconnect" else "Connect"
@@ -803,6 +852,8 @@ class MainActivity : AppCompatActivity() {
     /** Read device state right after connecting so every tab starts populated. */
     private fun autoRead() = autoSend(
         { send("STATUS", silent = true) },
+        { send("NAME", silent = true) },
+        { send("PIN", silent = true) },
         { send("HIST 5", silent = true) },
         { collectingRics = true; ricsBox.removeAllViews(); send("RICS", silent = true) },
         { refreshFiles() },

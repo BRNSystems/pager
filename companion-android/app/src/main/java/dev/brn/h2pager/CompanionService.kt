@@ -26,6 +26,11 @@ class CompanionService : Service() {
         const val ACTION_STOP = "dev.brn.h2pager.STOP"
         const val ACTION_SEND = "dev.brn.h2pager.SEND"
         const val ACTION_AUDIO = "dev.brn.h2pager.AUDIO"
+        const val ACTION_SELECT = "dev.brn.h2pager.SELECT"   // EXTRA_ADDRESS (+EXTRA_NAME); none = forget
+        const val EXTRA_ADDRESS = "address"
+        const val KIND_DEVICES = "devices"
+        const val PREF_ADDR = "pager_addr"
+        const val PREF_NAME = "pager_name"
         const val EXTRA_AUDIO_MODE = "audio_mode"   // mic | file | stop | rx | rxstop
         const val EXTRA_URI = "uri"
         const val EXTRA_NAME = "name"
@@ -40,7 +45,7 @@ class CompanionService : Service() {
         private const val KIND_CONNECTED = "connected"
         private const val CHANNEL_ID = "pager_companion"
         private const val NOTIFICATION_ID = 1001
-        private const val PREFS = "companion_service"
+        const val PREFS = "companion_service"
         private const val RECEIVED_LINES = "received_lines"
 
         fun start(context: Context) {
@@ -53,6 +58,10 @@ class CompanionService : Service() {
             context.startService(Intent(context, CompanionService::class.java).setAction(ACTION_STOP))
         }
 
+        fun select(context: Context, address: String?, name: String? = null) {
+            context.startService(Intent(context, CompanionService::class.java).setAction(ACTION_SELECT)
+                .putExtra(EXTRA_ADDRESS, address).putExtra(EXTRA_NAME, name))
+        }
         fun send(context: Context, command: String) {
             context.startService(Intent(context, CompanionService::class.java)
                 .setAction(ACTION_SEND).putExtra(EXTRA_COMMAND, command))
@@ -103,6 +112,14 @@ class CompanionService : Service() {
             audioOutUuid = MainActivity.AUDIO_OUT_UUID,
             onAudio = { rxPlayer.feed(it) },
         )
+        getSharedPreferences(PREFS, MODE_PRIVATE).let { p ->
+            link.preferredAddress = p.getString(PREF_ADDR, null)
+        }
+        link.onDevices = { broadcast(KIND_DEVICES, it.joinToString("\n")) }
+        link.onAutoChosen = { a, n ->
+            getSharedPreferences(PREFS, MODE_PRIVATE).edit().putString(PREF_ADDR, a).putString(PREF_NAME, n).apply()
+            link.preferredAddress = a
+        }
         tx = AudioTxStreamer(applicationContext, { link.mtu - 3 }, { link.sendAudio(it) },
             { broadcast(KIND_LOG, it) })
         locationManager = getSystemService(LOCATION_SERVICE) as LocationManager
@@ -120,6 +137,16 @@ class CompanionService : Service() {
             }
             ACTION_SEND -> intent.getStringExtra(EXTRA_COMMAND)?.let(link::send)
             ACTION_AUDIO -> handleAudio(intent)
+            ACTION_SELECT -> {
+                val addr = intent.getStringExtra(EXTRA_ADDRESS)
+                val ed = getSharedPreferences(PREFS, MODE_PRIVATE).edit()
+                if (addr == null) ed.remove(PREF_ADDR).remove(PREF_NAME)
+                else ed.putString(PREF_ADDR, addr).putString(PREF_NAME, intent.getStringExtra(EXTRA_NAME) ?: addr)
+                ed.apply()
+                link.preferredAddress = addr
+                if (link.isConnected) link.disconnect()      // auto-reconnect picks the new one
+                else if (addr != null) link.connectAddress(addr) else link.startScan()
+            }
             ACTION_START, null -> when {
                 !hasBlePermissions() -> broadcast(KIND_LOG, "Bluetooth permission is not granted.")
                 !link.isConnected -> link.startScan()

@@ -68,6 +68,45 @@ class BleLink(
 
     val isConnected: Boolean get() = gatt != null
 
+    // ── several pagers nearby ───────────────────────────────────────────
+    /** Saved pager to connect to (MAC); null = not chosen yet. */
+    @Volatile var preferredAddress: String? = null
+    /** More than one pager seen and none chosen (or the saved one is missing):
+     *  "address|name|rssi" per entry, for the picker. */
+    var onDevices: (List<String>) -> Unit = {}
+    /** Auto-picked the only pager in range: remember it. */
+    var onAutoChosen: (String, String) -> Unit = { _, _ -> }
+    private val seen = LinkedHashMap<String, Pair<String, Int>>()
+    private var decideScheduled = false
+
+    @SuppressLint("MissingPermission")
+    fun connectAddress(address: String) {
+        val mgr = context.getSystemService(Context.BLUETOOTH_SERVICE) as BluetoothManager
+        val dev = try { mgr.adapter?.getRemoteDevice(address) } catch (e: Exception) { null } ?: return
+        stopped = false
+        stopScan()
+        if (gatt == null) { onLog("Connecting to ${seen[address]?.first ?: address}…"); connectTo(dev) }
+    }
+
+    private fun seenList() = seen.map { (a, v) -> "$a|${v.first}|${v.second}" }
+
+    /** Collection window over: pick, or ask the user. */
+    private fun decide() {
+        decideScheduled = false
+        if (!scanning || gatt != null) return
+        val pref = preferredAddress
+        if (pref != null) return                      // still waiting for the saved one
+        when (seen.size) {
+            0 -> {}
+            1 -> {
+                val (addr, v) = seen.entries.first().let { it.key to it.value }
+                stopScan(); onAutoChosen(addr, v.first)
+                onLog("Found ${v.first}, connecting…"); connectAddress(addr)
+            }
+            else -> { stopScan(); onLog("${seen.size} pagers in range: pick one."); onDevices(seenList()) }
+        }
+    }
+
     fun hasConnectPermission() = Build.VERSION.SDK_INT < Build.VERSION_CODES.S ||
         ContextCompat.checkSelfPermission(context, Manifest.permission.BLUETOOTH_CONNECT) == PackageManager.PERMISSION_GRANTED
 
@@ -85,11 +124,18 @@ class BleLink(
         scanner = adapter.bluetoothLeScanner
         val filters = listOf(ScanFilter.Builder().setServiceUuid(ParcelUuid(serviceUuid)).build())
         val settings = ScanSettings.Builder().setScanMode(ScanSettings.SCAN_MODE_LOW_LATENCY).build()
-        onLog("Scanning for H2 Pager…")
+        seen.clear(); decideScheduled = false
+        onLog(preferredAddress?.let { "Scanning for saved pager ($it)…" } ?: "Scanning for pagers…")
         scanner?.startScan(filters, settings, scanCallback)
         mainHandler.postDelayed({
             if (scanning) {
                 stopScan()
+                // Saved pager absent but others around: let the user switch.
+                if (gatt == null && preferredAddress != null && seen.isNotEmpty() &&
+                    seen.keys.none { it == preferredAddress }) {
+                    onLog("Saved pager not found; ${seen.size} other pager(s) in range.")
+                    onDevices(seenList())
+                }
                 // Nothing found: keep trying instead of waiting for another button press.
                 if (gatt == null) { onLog("Not found, scanning again…"); mainHandler.postDelayed({ if (!stopped && gatt == null) startScan() }, 800) }
             }
@@ -106,7 +152,18 @@ class BleLink(
             // queued when the first one stops the scan. Without this guard each
             // one started another connectGatt and the connections fought.
             if (!scanning || gatt != null) return
-            stopScan(); onLog("Found ${r.device.name ?: r.device.address}, connecting…"); connectTo(r.device)
+            val addr = r.device.address
+            val name = r.scanRecord?.deviceName ?: try { r.device.name } catch (e: SecurityException) { null } ?: addr
+            seen[addr] = name to r.rssi
+            val pref = preferredAddress
+            if (pref != null) {
+                if (addr.equals(pref, ignoreCase = true)) {
+                    stopScan(); onLog("Found $name, connecting…"); connectTo(r.device)
+                }
+                return
+            }
+            // Nothing chosen yet: listen 1.5 s so every pager in range shows up.
+            if (!decideScheduled) { decideScheduled = true; mainHandler.postDelayed({ decide() }, 1500) }
         }
         override fun onScanFailed(e: Int) { scanning = false; onLog("Scan failed ($e)") }
     }

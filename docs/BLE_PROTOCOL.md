@@ -39,6 +39,28 @@ with that flag on — see `main/pager_config.h` and the README's
 | `RFPRESET [name]` | Apply (or list, if `name` omitted) a CC1101 modulation preset. |
 | `RFFAN START\|STOP\|STATUS [center_MHz] [step_kHz] [BLE]` | Frequency analyzer sweep; `BLE` streams bins live instead of only reporting at the end. |
 
+## Identity and pairing (several pagers, display-less use)
+
+| Command | Reply | Notes |
+|---|---|---|
+| `NAME` | `NAME H2 Pager 1A2B` | advertised name; the default adds the last 2 bytes of the BT MAC |
+| `NAME <1-20 chars>` | `OK NAME …` | saved in NVS; the phone sees it after reconnecting |
+| `NAME DEFAULT` | `OK NAME H2 Pager 1A2B` | |
+| `PIN` | `PIN RANDOM …` / `PIN FIXED 123456` | |
+| `PIN <1-999999>` | `OK PIN FIXED …` | fixed pairing PIN for units without a display (NVS, applies to new pairings) |
+| `PIN RANDOM` | `OK PIN RANDOM` | new random PIN for each pairing |
+
+The pairing PIN always appears on the OLED, and on the USB serial console as
+`==== BLE PAIRING PIN: 123456 (random) ====`. `BLE_FIXED_PASSKEY` in
+`pager_config.h` sets a compile-time default. `BLE_NAME_MAC_SUFFIX 0` drops
+the suffix. These commands also work from the USB serial console, so a
+headless pager can be set up before it is ever paired.
+
+The Android app scans by service UUID and remembers the chosen pager's
+address. If several pagers are in range and none is saved, it shows a
+picker. Long-press the title bar, or use Tools → *Switch pager…*, to choose
+again.
+
 ## Raw RF capture/replay (`RF_RAW_ENABLE && BLE_ALLOW_RF_RAW`)
 
 | Command | Notes |

@@ -12,6 +12,7 @@
 #include <string.h>
 
 #include "esp_log.h"
+#include "esp_mac.h"
 #include "esp_random.h"
 #include "freertos/FreeRTOS.h"
 #include "freertos/queue.h"
@@ -61,6 +62,17 @@ static uint8_t own_addr_type;
 static volatile bool active;
 static volatile bool subscribed;
 static volatile uint32_t passkey;
+static char dev_name[BLE_NAME_MAX + 1];
+static uint32_t pin_setting = BLE_FIXED_PASSKEY;
+
+static void default_name(char *out, size_t n)
+{
+    uint8_t mac[6] = {0};
+    if (BLE_NAME_MAC_SUFFIX && esp_read_mac(mac, ESP_MAC_BT) == ESP_OK)
+        snprintf(out, n, "%s %02X%02X", BLE_DEVICE_NAME, mac[4], mac[5]);
+    else
+        snprintf(out, n, "%s", BLE_DEVICE_NAME);
+}
 static QueueHandle_t cmd_queue;
 static SemaphoreHandle_t host_stopped;
 static bool stack_initialized;
@@ -208,13 +220,14 @@ static int gap_event(struct ble_gap_event *event, void *arg)
     }
     case BLE_GAP_EVENT_PASSKEY_ACTION:
         if (event->passkey.params.action == BLE_SM_IOACT_DISP) {
-            uint32_t pin = BLE_FIXED_PASSKEY ? (uint32_t)BLE_FIXED_PASSKEY
-                                             : (esp_random() % 1000000U);
+            uint32_t pin = pin_setting ? pin_setting : (esp_random() % 1000000U);
             if (pin == 0)
                 pin = 1;
             struct ble_sm_io io = {.action = BLE_SM_IOACT_DISP, .passkey = pin};
             passkey = pin;
-            ESP_LOGI(TAG, "pairing PIN shown on display");
+            /* Display-less units: the PIN is also on the USB console. */
+            ESP_LOGW(TAG, "==== BLE PAIRING PIN: %06lu (%s) ====", (unsigned long)pin,
+                     pin_setting ? "fixed" : "random");
             ble_sm_inject_io(event->passkey.conn_handle, &io);
         }
         return 0;
@@ -286,6 +299,25 @@ bool pager_ble_connected(void) { return conn_handle != BLE_HS_CONN_HANDLE_NONE; 
 bool pager_ble_authorized(void) { return link_authorized(); }
 uint32_t pager_ble_passkey(void) { return passkey; }
 
+void pager_ble_set_name(const char *name)
+{
+    if (name && *name) snprintf(dev_name, sizeof(dev_name), "%s", name);
+    else default_name(dev_name, sizeof(dev_name));
+    if (!active) return;
+    ble_svc_gap_device_name_set(dev_name);
+    if (conn_handle == BLE_HS_CONN_HANDLE_NONE)
+        advertise();               /* refresh the scan response now */
+}
+
+const char *pager_ble_name(void)
+{
+    if (!dev_name[0]) default_name(dev_name, sizeof(dev_name));
+    return dev_name;
+}
+
+void pager_ble_set_pin(uint32_t pin) { pin_setting = pin > 999999U ? 0 : pin; }
+uint32_t pager_ble_pin_setting(void) { return pin_setting; }
+
 esp_err_t pager_ble_start(void)
 {
     if (active)
@@ -327,13 +359,15 @@ esp_err_t pager_ble_start(void)
         stack_initialized = false;
         return ESP_FAIL;
     }
-    ble_svc_gap_device_name_set(BLE_DEVICE_NAME);
+    if (!dev_name[0]) default_name(dev_name, sizeof(dev_name));
+    ble_svc_gap_device_name_set(dev_name);
     ble_att_set_preferred_mtu(BLE_PREFERRED_MTU);
     ble_store_config_init();
 
     active = true;
     nimble_port_freertos_init(host_task);
-    ESP_LOGI(TAG, "BLE started as \"%s\"", BLE_DEVICE_NAME);
+    ESP_LOGI(TAG, "BLE started as \"%s\" (PIN %s)", dev_name,
+             pin_setting ? "fixed" : "random, printed here when pairing");
     return ESP_OK;
 }
 
@@ -466,6 +500,10 @@ bool pager_ble_active(void) { return false; }
 bool pager_ble_authorized(void) { return false; }
 bool pager_ble_connected(void) { return false; }
 uint32_t pager_ble_passkey(void) { return 0; }
+void pager_ble_set_name(const char *name) { (void)name; }
+const char *pager_ble_name(void) { return BLE_DEVICE_NAME; }
+void pager_ble_set_pin(uint32_t pin) { (void)pin; }
+uint32_t pager_ble_pin_setting(void) { return 0; }
 bool pager_ble_next_command(char *out, size_t out_len) { (void)out; (void)out_len; return false; }
 void pager_ble_send(const char *text) { (void)text; }
 void pager_ble_printf(const char *fmt, ...) { (void)fmt; }

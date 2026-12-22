@@ -173,10 +173,20 @@
 #ifndef BLE_REQUIRE_PAIRING
 #define BLE_REQUIRE_PAIRING 1
 #endif
-/* 0 = random PIN each pairing; 1..999999 = fixed PIN (weak, test only). */
+/* 0 = random PIN each pairing (shown on the OLED *and* printed on the USB
+ * serial console, so a display-less build can still pair); 1..999999 =
+ * fixed PIN for headless units. Runtime override: "PIN <6 digits>|RANDOM"
+ * (stored in NVS). A fixed PIN is weaker: anyone who knows it can pair
+ * while the pager advertises. */
 #ifndef BLE_FIXED_PASSKEY
 #define BLE_FIXED_PASSKEY   0
 #endif
+/* Append the last 2 bytes of the BT MAC to the default name ("H2 Pager
+ * 1A2B") so several pagers can be told apart. "NAME <x>" renames (NVS). */
+#ifndef BLE_NAME_MAC_SUFFIX
+#define BLE_NAME_MAC_SUFFIX 1
+#endif
+#define BLE_NAME_MAX        20            /* fits the 31-byte scan response */
 #ifndef BLE_BONDING
 #define BLE_BONDING         1             /* remember paired phones in NVS */
 #endif

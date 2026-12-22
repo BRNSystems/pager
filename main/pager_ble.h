@@ -28,6 +28,15 @@ bool pager_ble_connected(void);
 /* Non-zero while a pairing PIN must be shown to the user; changes on new PIN. */
 uint32_t pager_ble_passkey(void);
 
+/* Advertised device name. set_name() works before or after start; an
+ * empty/NULL name restores the default (BLE_DEVICE_NAME [+ MAC suffix]).
+ * Takes effect on the next advertisement (now, if nobody is connected). */
+void pager_ble_set_name(const char *name);
+const char *pager_ble_name(void);
+/* Pairing PIN policy: 0 = random per pairing, 1..999999 = fixed. */
+void pager_ble_set_pin(uint32_t pin);
+uint32_t pager_ble_pin_setting(void);
+
 /* Pop one queued command line (NUL-terminated). Returns false when empty. */
 bool pager_ble_next_command(char *out, size_t out_len);
 
