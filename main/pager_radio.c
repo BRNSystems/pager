@@ -67,6 +67,14 @@ bool pager_radio_packet_tx(const uint8_t *data, uint8_t len, uint32_t timeout_ms
     if (len)
         pager_cc1101_write_burst(CC1101_REG_FIFO, data, len);
 
+    /* Global TX power. OOK needs PATABLE[0]=off/[1]=on with PA_POWER=1. */
+    {
+        uint8_t pa[8] = {0};
+        bool ook = s_cfg.modulation == CC1101_MOD_ASK_OOK;
+        pa[ook ? 1 : 0] = pager_txpower_pa_byte(0);
+        pager_cc1101_set_patable(pa);
+        cc_write(0x22, ook ? 0x11 : 0x10);   /* FREND0 PA_POWER */
+    }
     cc_strobe(CC1101_STROBE_STX);
 
     TickType_t deadline = xTaskGetTickCount() + pdMS_TO_TICKS(timeout_ms ? timeout_ms : 2000U);

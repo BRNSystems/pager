@@ -12,6 +12,7 @@
 #include <string.h>
 
 #include "esp_log.h"
+#include "esp_timer.h"
 #include "esp_mac.h"
 #include "esp_random.h"
 #include "freertos/FreeRTOS.h"
@@ -62,7 +63,13 @@ static uint8_t own_addr_type;
 static volatile bool active;
 static volatile bool subscribed;
 static volatile uint32_t passkey;
-static bool want_fast;
+static bool want_fast;           /* explicitly requested (audio stream/upload/RX) */
+static bool auto_fast;           /* bulk traffic seen (file lists, logs, captures, uploads) */
+static volatile uint32_t bulk_bytes;
+static int64_t bulk_window_us, bulk_last_us;
+#define BULK_WINDOW_US   500000   /* measure traffic over 0.5 s */
+#define BULK_BYTES       1500U    /* >= 3 KB/s either way => go fast */
+#define BULK_IDLE_US     3000000  /* relax 3 s after the burst ends */
 static uint16_t link_itvl;          /* units of 1.25 ms */
 static uint8_t link_phy = 1;
 static char link_info[48];
@@ -71,8 +78,8 @@ static void apply_link_params(void)
 {
     if (conn_handle == BLE_HS_CONN_HANDLE_NONE) return;
     struct ble_gap_upd_params p = {
-        .itvl_min = want_fast ? 6 : 24,          /* 7.5 / 30 ms */
-        .itvl_max = want_fast ? 12 : 40,         /* 15  / 50 ms */
+        .itvl_min = (want_fast || auto_fast) ? 6 : 24,    /* 7.5 / 30 ms */
+        .itvl_max = (want_fast || auto_fast) ? 12 : 40,   /* 15  / 50 ms */
         .latency = 0,
         .supervision_timeout = 400,              /* 4 s */
         .min_ce_len = 0, .max_ce_len = 0,
@@ -80,7 +87,7 @@ static void apply_link_params(void)
     int rc = ble_gap_update_params(conn_handle, &p);
     if (rc != 0 && rc != BLE_HS_EALREADY)
         ESP_LOGW(TAG, "conn param update rc=%d", rc);
-    if (want_fast) {
+    if (want_fast || auto_fast) {
         ble_gap_set_prefered_le_phy(conn_handle, BLE_GAP_LE_PHY_2M_MASK, BLE_GAP_LE_PHY_2M_MASK,
                                     BLE_GAP_LE_PHY_CODED_ANY);
         ble_gap_set_data_len(conn_handle, 251, 2120);
@@ -123,6 +130,7 @@ static int rx_access(uint16_t conn, uint16_t attr, struct ble_gatt_access_ctxt *
     if (ble_hs_mbuf_to_flat(ctxt->om, cmd.line, sizeof(cmd.line) - 1U, &len) != 0)
         return BLE_ATT_ERR_UNLIKELY;
     cmd.line[len] = '\0';
+    bulk_bytes += len;
     /* Drop the queue entry rather than blocking the host task when the main loop is busy. */
     if (xQueueSend(cmd_queue, &cmd, 0) != pdTRUE)
         return BLE_ATT_ERR_INSUFFICIENT_RES;
@@ -139,6 +147,7 @@ static int audio_in_access(uint16_t conn, uint16_t attr, struct ble_gatt_access_
     uint16_t len = 0;
     if (ble_hs_mbuf_to_flat(ctxt->om, buf, sizeof(buf), &len) != 0)
         return BLE_ATT_ERR_INVALID_ATTR_VALUE_LEN;
+    bulk_bytes += len;
     pager_ble_audio_sink_t sink = audio_sink;
     if (sink && len)
         sink(buf, len);          /* runs on the NimBLE host task: keep it short */
@@ -239,8 +248,18 @@ static int gap_event(struct ble_gap_event *event, void *arg)
     case BLE_GAP_EVENT_ENC_CHANGE:
         passkey = 0;
         ESP_LOGI(TAG, "link security update, status=%d", event->enc_change.status);
-        if (event->enc_change.status != 0)
-            ble_gap_terminate(event->enc_change.conn_handle, BLE_ERR_REM_USER_CONN_TERM);
+        /* Don't hang up on a failed encryption. The usual cause is a stale
+         * bond: the phone kept keys this pager lost (reflash / NVS erase).
+         * Terminating made the phone retry the same dead key forever ("needs
+         * a reset"). Staying connected lets the phone's next protected GATT
+         * access trigger a fresh pairing; the attributes still require an
+         * authenticated link, and the app gives up and re-pairs if not. */
+        if (event->enc_change.status != 0) {
+            struct ble_gap_conn_desc d;
+            if (ble_gap_conn_find(event->enc_change.conn_handle, &d) == 0)
+                ble_store_util_delete_peer(&d.peer_id_addr);   /* drop any half record */
+            ESP_LOGW(TAG, "encryption failed (stale bond on the phone?): waiting for re-pairing");
+        }
         return 0;
     case BLE_GAP_EVENT_REPEAT_PAIRING: {
         struct ble_gap_conn_desc desc;
@@ -348,7 +367,7 @@ void pager_ble_set_fast(bool fast)
 {
     if (fast == want_fast) return;
     want_fast = fast;
-    apply_link_params();
+    if (!auto_fast) apply_link_params();
 }
 
 const char *pager_ble_link_info(void)
@@ -357,7 +376,7 @@ const char *pager_ble_link_info(void)
     snprintf(link_info, sizeof(link_info), "ITVL %u.%02uMS PHY %s MTU %u%s",
              (unsigned)(link_itvl * 125U / 100U), (unsigned)(link_itvl * 125U % 100U),
              link_phy == 2 ? "2M" : link_phy == 3 ? "CODED" : "1M",
-             (unsigned)pager_ble_mtu(), want_fast ? " FAST" : "");
+             (unsigned)pager_ble_mtu(), want_fast ? " FAST" : auto_fast ? " FAST(AUTO)" : "");
     return link_info;
 }
 
@@ -454,8 +473,29 @@ void pager_ble_stop(void)
     ESP_LOGI(TAG, "BLE stopped");
 }
 
+/* Any bulk transfer (file listing/download, RF log dumps, captures, raw
+ * streams, uploads) flips the link into fast mode by itself, and back to
+ * relaxed once it has been quiet for 3 s. */
+static void bulk_tick(void)
+{
+    if (conn_handle == BLE_HS_CONN_HANDLE_NONE) { auto_fast = false; bulk_bytes = 0; return; }
+    int64_t now = esp_timer_get_time();
+    if (now - bulk_window_us < BULK_WINDOW_US) return;
+    uint32_t n = bulk_bytes;
+    bulk_bytes = 0;
+    bulk_window_us = now;
+    if (n >= BULK_BYTES) {
+        bulk_last_us = now;
+        if (!auto_fast) { auto_fast = true; if (!want_fast) apply_link_params(); }
+    } else if (auto_fast && now - bulk_last_us > BULK_IDLE_US) {
+        auto_fast = false;
+        if (!want_fast) apply_link_params();
+    }
+}
+
 bool pager_ble_next_command(char *out, size_t out_len)
 {
+    bulk_tick();
     /* Watchdog: restart advertising if it has been off for a while with no
      * connection. It must be debounced: the instant a phone connects, the
      * controller stops advertising a few ms before the CONNECT event reaches
@@ -503,6 +543,7 @@ void pager_ble_send(const char *text)
     if (!active || !subscribed || !text || !link_authorized())
         return;
     size_t len = strlen(text);
+    bulk_bytes += (uint32_t)len;
     uint16_t chunk = ble_att_mtu(conn_handle);
     chunk = chunk > 3U ? chunk - 3U : 20U;
     for (size_t off = 0; off < len;) {
@@ -535,6 +576,7 @@ bool pager_ble_send_audio(const uint8_t *data, size_t len)
     if (!om)
         return false;
     /* ENOMEM = controller backlog: drop the frame, audio must not block. */
+    bulk_bytes += (uint32_t)len;
     return ble_gatts_notify_custom(conn_handle, audio_out_handle, om) == 0;
 }
 

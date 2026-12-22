@@ -39,6 +39,14 @@ with that flag on — see `main/pager_config.h` and the README's
 | `RFPRESET [name]` | Apply (or list, if `name` omitted) a CC1101 modulation preset. |
 | `RFFAN START\|STOP\|STATUS [center_MHz] [step_kHz] [BLE]` | Frequency analyzer sweep; `BLE` streams bins live instead of only reporting at the end. |
 
+## Global TX power
+
+`TXPOWER` → `TXPOWER +10DBM`. `TXPOWER -30|-20|-15|-10|0|5|7|10` (also `LOW`/`MID`/`HIGH` = −10/0/+10) → `OK TXPOWER …`, saved in NVS. Used by POCSAG `SEND`, every OOK transmit (replay, `RFCODESEND`, `RFLOGPLAY`, brute, remotes), packet TX and music/walkie. The rfcat bridge is the exception: its host writes PATABLE itself.
+
+`TXPOWER RAW <0x01-0xFF>` forces a raw PATABLE byte for every transmitter (calibration, not saved, cleared by `TXPOWER <dBm>` or `TXPOWER RAW OFF`).
+
+The link goes fast by itself (7.5–15 ms interval, 2M PHY) whenever traffic tops ~3 KB/s, and relaxes after 3 s of quiet.
+
 ## Identity and pairing (several pagers, display-less use)
 
 | Command | Reply | Notes |

@@ -8,6 +8,7 @@
 #include "freertos/FreeRTOS.h"
 #include "freertos/task.h"
 #include "pager_config.h"
+#include "pager_cc1101.h"
 
 #if RF_RAW_ENABLE
 
@@ -222,7 +223,7 @@ esp_err_t pager_ook_transmit(spi_device_handle_t radio, gpio_num_t data_gpio,
     spi_write(radio, 0x22, 0x11); /* FREND0: PA_POWER = 1 */
     spi_write(radio, 0x02, 0x2E); /* GDO0: high-Z -- the ESP drives it as async TX data.
                                    * 0x0E is carrier-sense OUTPUT and would fight the ESP pin. */
-    pa_table_write(radio, 0x00, TX_PATABLE_VALUE); /* PATABLE[0]=off, [1]=on */
+    pa_table_write(radio, 0x00, pager_txpower_pa_byte(freq_hz)); /* PATABLE[0]=off, [1]=on (global power) */
     gpio_set_direction(data_gpio, GPIO_MODE_OUTPUT);
     gpio_set_level(data_gpio, 0);
     spi_strobe(radio, 0x33); /* SCAL */

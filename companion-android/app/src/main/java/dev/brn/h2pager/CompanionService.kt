@@ -26,6 +26,9 @@ class CompanionService : Service() {
         const val ACTION_STOP = "dev.brn.h2pager.STOP"
         const val ACTION_SEND = "dev.brn.h2pager.SEND"
         const val ACTION_AUDIO = "dev.brn.h2pager.AUDIO"
+        const val ACTION_CAPTURE = "dev.brn.h2pager.CAPTURE"  // EXTRA_RESULT_CODE + EXTRA_DATA from the consent screen
+        const val EXTRA_RESULT_CODE = "result_code"
+        const val EXTRA_DATA = "data"
         const val ACTION_SELECT = "dev.brn.h2pager.SELECT"   // EXTRA_ADDRESS (+EXTRA_NAME); none = forget
         const val EXTRA_ADDRESS = "address"
         const val KIND_DEVICES = "devices"
@@ -58,6 +61,11 @@ class CompanionService : Service() {
             context.startService(Intent(context, CompanionService::class.java).setAction(ACTION_STOP))
         }
 
+        /** Start streaming the phone's audio output (after MediaProjection consent). */
+        fun capture(context: Context, resultCode: Int, data: Intent) {
+            context.startService(Intent(context, CompanionService::class.java).setAction(ACTION_CAPTURE)
+                .putExtra(EXTRA_RESULT_CODE, resultCode).putExtra(EXTRA_DATA, data))
+        }
         fun select(context: Context, address: String?, name: String? = null) {
             context.startService(Intent(context, CompanionService::class.java).setAction(ACTION_SELECT)
                 .putExtra(EXTRA_ADDRESS, address).putExtra(EXTRA_NAME, name))
@@ -122,7 +130,7 @@ class CompanionService : Service() {
             link.preferredAddress = a
         }
         tx = AudioTxStreamer(applicationContext, { link.mtu - 3 }, { link.sendAudio(it) },
-            { broadcast(KIND_LOG, it) })
+            { broadcast(KIND_LOG, it) }, { link.audioBacklog })
         locationManager = getSystemService(LOCATION_SERVICE) as LocationManager
     }
 
@@ -138,6 +146,7 @@ class CompanionService : Service() {
             }
             ACTION_SEND -> intent.getStringExtra(EXTRA_COMMAND)?.let(link::send)
             ACTION_AUDIO -> handleAudio(intent)
+            ACTION_CAPTURE -> startCapture(intent)
             ACTION_SELECT -> {
                 val addr = intent.getStringExtra(EXTRA_ADDRESS)
                 val ed = getSharedPreferences(PREFS, MODE_PRIVATE).edit()
@@ -175,14 +184,15 @@ class CompanionService : Service() {
                 finishRx()
                 link.setHighPriority(true)
                 tx.disarm()
-                link.send(if (mode == "mic") "AUDIO STREAM VOICE" else "AUDIO STREAM")
+                val rateNow = audioRate()                       // also loads codec + mic gain
+                link.send((if (mode == "mic") "AUDIO STREAM VOICE" else "AUDIO STREAM") + fmtSuffix())
                 if (mode == "mic") {
                     if (!micGranted()) { broadcast(KIND_LOG, "Microphone permission is not granted."); return }
                     promoteForMic()
-                    tx.startMic(recordTo = if (record) newRecording(this, "mic_tx") else null, rate = audioRate())
+                    tx.startMic(recordTo = if (record) newRecording(this, "mic_tx") else null, rate = rateNow)
                 } else {
                     val uri = intent.getStringExtra(EXTRA_URI)?.let(android.net.Uri::parse) ?: return
-                    tx.startFile(uri, audioRate())
+                    tx.startFile(uri, rateNow)
                 }
             }
             "upload" -> {
@@ -190,7 +200,7 @@ class CompanionService : Service() {
                 val name = intent.getStringExtra(EXTRA_NAME) ?: "music.wav"
                 startUpload(uri, name)
             }
-            "stop" -> { tx.stop(); link.send("AUDIO STOP"); link.setHighPriority(false) }
+            "stop" -> { tx.stop(); stopProjection(); link.send("AUDIO STOP"); link.setHighPriority(false) }
             "rx" -> {
                 tx.stop(); link.setHighPriority(true); rxPlayer.start()
                 if (record) rxPlayer.record(newRecording(this, "rx"))
@@ -209,8 +219,9 @@ class CompanionService : Service() {
                 finishRx()
                 promoteForMic()
                 tx.disarm()
-                link.send("AUDIO STREAM VOICE")
-                tx.startMic(recordTo = if (walkieRecord) newRecording(this, "walkie_tx") else null, rate = audioRate())
+                val rateNow = audioRate()
+                link.send("AUDIO STREAM VOICE" + fmtSuffix())
+                tx.startMic(recordTo = if (walkieRecord) newRecording(this, "walkie_tx") else null, rate = rateNow)
             }
             "ptt_up" -> {
                 if (!walkie) return
@@ -234,18 +245,30 @@ class CompanionService : Service() {
     @Volatile private var upState = 0      // 0 idle, 1 waiting READY, 2 sending, 3 done/failed
 
     /** Selected audio mode's stream rate (set by Music → Apply / AUDIO MODE replies). */
-    private fun audioRate() = getSharedPreferences(PREFS, MODE_PRIVATE).getInt("audio_rate", 8000)
+    private fun audioRate(): Int {
+        val p = getSharedPreferences(PREFS, MODE_PRIVATE)
+        tx.agc.gainDb = p.getInt("mic_gain", -1)      // refreshed at every stream start
+        tx.pcm8 = p.getBoolean("audio_pcm8", false)
+        return p.getInt("audio_rate", 8000)
+    }
     private val MODE_RE = Regex("""^(?:OK )?AUDIO MODE[ =](NFM|WIDE|WFM)(?: (\d+)|\b)""")
 
     /** Audio control lines; false = consumed here (not logged: FILL is 4/s). */
     private fun audioLine(line: String): Boolean {
+        if (line.startsWith("OK AUDIO RX ")) rxPlayer.pcm8 = line.contains(" PCM8 ")
         when {
             line.startsWith("AUDIO FILL ") -> {
                 line.removePrefix("AUDIO FILL ").substringBefore(' ').toIntOrNull()?.let { tx.onFill(it) }
                 return false
             }
-            line.startsWith("OK AUDIO STREAM IMA4 ") ->
-                line.substringAfterLast(' ').toIntOrNull()?.let { tx.arm(it) }
+            line.startsWith("OK AUDIO STREAM ") -> {
+                // "OK AUDIO STREAM IMA4 <rate> [BUF <ms>]" (older firmware: no BUF)
+                val t = line.split(' ')
+                val bi = t.indexOf("BUF")
+                val buf = if (bi >= 0) t.getOrNull(bi + 1)?.toIntOrNull() else null
+                val rate = (if (bi >= 0) t.getOrNull(bi - 1) else t.lastOrNull())?.toIntOrNull()
+                rate?.let { tx.arm(it, buf ?: 0) }
+            }
             line.startsWith("ERR AUDIO") -> tx.disarm()
         }
         MODE_RE.find(line)?.let { m ->
@@ -254,6 +277,8 @@ class CompanionService : Service() {
         }
         return true
     }
+
+    private fun fmtSuffix() = if (tx.pcm8) " PCM8" else ""
 
     @Volatile private var upWindow = 4096
 
@@ -274,9 +299,11 @@ class CompanionService : Service() {
         Thread({
             try {
                 val rate = audioRate()
-                broadcast(KIND_LOG, "Converting to ${rate / 1000} kHz IMA-ADPCM…")
-                val wav = convertToImaWav(applicationContext, uri, rate)
-                broadcast(KIND_LOG, "Uploading $name (${wav.size / 1024} KB, ~${wav.size / (rate / 2 + rate / 64)} s of audio)…")
+                val pcm8 = tx.pcm8
+                broadcast(KIND_LOG, "Converting to ${rate / 1000} kHz ${if (pcm8) "8-bit PCM" else "IMA-ADPCM"}…")
+                val wav = if (pcm8) convertToPcm8Wav(applicationContext, uri, rate) else convertToImaWav(applicationContext, uri, rate)
+                val bps = if (pcm8) rate else rate / 2 + rate / 64
+                broadcast(KIND_LOG, "Uploading $name (${wav.size / 1024} KB, ~${wav.size / bps} s of audio)…")
                 val t0 = System.currentTimeMillis()
                 upAcked = 0; upState = 1
                 main.post { link.setHighPriority(true) }
@@ -327,14 +354,51 @@ class CompanionService : Service() {
 
     /** Android 14+ only lets a service record while it holds the microphone
      *  foreground type; it has to be added while the app is in front. */
-    private fun promoteForMic() {
+    private var projection: android.media.projection.MediaProjection? = null
+
+    private fun stopProjection() { projection?.stop(); projection = null }
+
+    @Suppress("DEPRECATION")
+    private fun startCapture(intent: Intent) {
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.Q) { broadcast(KIND_LOG, "Phone-audio streaming needs Android 10+."); return }
+        if (!link.hasAudio) { broadcast(KIND_LOG, "Pager firmware has no audio channel."); return }
+        if (!micGranted()) { broadcast(KIND_LOG, "Phone-audio capture needs the microphone permission."); return }
+        val data: Intent = (if (Build.VERSION.SDK_INT >= 33) intent.getParcelableExtra(EXTRA_DATA, Intent::class.java)
+                            else intent.getParcelableExtra(EXTRA_DATA)) ?: return
+        val code = intent.getIntExtra(EXTRA_RESULT_CODE, 0)
+        // Android 14+: the service must already run as mediaProjection type.
+        promote(projection = true)
+        val mpm = getSystemService(MEDIA_PROJECTION_SERVICE) as android.media.projection.MediaProjectionManager
+        stopProjection()
+        val proj = try { mpm.getMediaProjection(code, data) } catch (e: Exception) { null }
+        if (proj == null) { broadcast(KIND_LOG, "Screen/audio capture consent was not usable; try again."); return }
+        projection = proj
+        proj.registerCallback(object : android.media.projection.MediaProjection.Callback() {
+            override fun onStop() { main.post { tx.stop(); projection = null } }
+        }, main)
+        walkie = false
+        finishRx()
+        link.setHighPriority(true)
+        tx.disarm()
+        val rateNow = audioRate()
+        link.send("AUDIO STREAM" + fmtSuffix())    // music, not voice: SRD check applies
+        tx.startCapture(proj, rateNow)
+    }
+
+    private fun promoteForMic() = promote(projection = false)
+
+    private fun promote(projection: Boolean) {
         if (Build.VERSION.SDK_INT < Build.VERSION_CODES.R) return
+        var types = ServiceInfo.FOREGROUND_SERVICE_TYPE_CONNECTED_DEVICE
+        if (ContextCompat.checkSelfPermission(this, Manifest.permission.ACCESS_FINE_LOCATION) == PackageManager.PERMISSION_GRANTED ||
+            ContextCompat.checkSelfPermission(this, Manifest.permission.ACCESS_COARSE_LOCATION) == PackageManager.PERMISSION_GRANTED)
+            types = types or ServiceInfo.FOREGROUND_SERVICE_TYPE_LOCATION
+        if (micGranted()) types = types or ServiceInfo.FOREGROUND_SERVICE_TYPE_MICROPHONE
+        if (projection) types = types or ServiceInfo.FOREGROUND_SERVICE_TYPE_MEDIA_PROJECTION
         try {
-            startForeground(NOTIFICATION_ID, buildNotification(),
-                ServiceInfo.FOREGROUND_SERVICE_TYPE_CONNECTED_DEVICE or ServiceInfo.FOREGROUND_SERVICE_TYPE_LOCATION or
-                    ServiceInfo.FOREGROUND_SERVICE_TYPE_MICROPHONE)
+            startForeground(NOTIFICATION_ID, buildNotification(), types)
         } catch (e: Exception) {
-            broadcast(KIND_LOG, "Mic streaming only while the app is open (${e.javaClass.simpleName}).")
+            broadcast(KIND_LOG, "Streaming only while the app is open (${e.javaClass.simpleName}).")
         }
     }
 
@@ -352,7 +416,7 @@ class CompanionService : Service() {
         }
         listOf(LocationManager.GPS_PROVIDER, LocationManager.NETWORK_PROVIDER).forEach { provider ->
             if (locationManager.isProviderEnabled(provider)) {
-                locationManager.requestLocationUpdates(provider, 10_000L, 10f, locationListener)
+                locationManager.requestLocationUpdates(provider, 10_000L, 10f, locationListener, android.os.Looper.getMainLooper())
             }
         }
     }

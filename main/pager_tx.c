@@ -8,6 +8,7 @@
 #include "freertos/FreeRTOS.h"
 #include "freertos/task.h"
 #include "pager_config.h"
+#include "pager_cc1101.h"
 
 #define POCSAG_SYNC_WORD 0x7CD215D8UL
 #define POCSAG_IDLE_WORD 0x7A89C197UL
@@ -161,7 +162,7 @@ esp_err_t pager_tx_send(spi_device_handle_t radio, gpio_num_t data_gpio,
 
     ESP_ERROR_CHECK(tx_strobe(radio, 0x36));       /* SIDLE */
     ESP_ERROR_CHECK(tx_spi_write(radio, 0x02, 0x0E)); /* async serial input */
-    ESP_ERROR_CHECK(tx_write_pa_entry(radio, TX_PATABLE_VALUE));
+    ESP_ERROR_CHECK(tx_write_pa_entry(radio, pager_txpower_pa_byte(0)));   /* global TX power */
     ESP_ERROR_CHECK(gpio_set_direction(data_gpio, GPIO_MODE_OUTPUT));
     gpio_set_level(data_gpio, 0);
     ESP_ERROR_CHECK(tx_strobe(radio, 0x33));       /* SCAL */

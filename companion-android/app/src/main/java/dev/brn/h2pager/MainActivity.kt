@@ -95,6 +95,7 @@ class MainActivity : AppCompatActivity() {
     internal lateinit var histBox: LinearLayout
     internal lateinit var ricsBox: LinearLayout
     internal lateinit var presetSpinner: Spinner
+    internal lateinit var txPowerSpinner: Spinner
     internal var collectingRics = false
     internal lateinit var faCenterField: EditText
     internal lateinit var faStepField: EditText
@@ -163,6 +164,29 @@ class MainActivity : AppCompatActivity() {
                 CompanionService.audio(this, "upload", uri, "$base.wav")
             } else CompanionService.audio(this, "file", uri)
         }
+    /** Phone-output streaming: mic permission (capture needs it), then the
+     *  system "start recording/casting" consent, then the service. */
+    private val projectionLauncher =
+        registerForActivityResult(ActivityResultContracts.StartActivityForResult()) { r ->
+            val d = r.data
+            if (r.resultCode == RESULT_OK && d != null) CompanionService.capture(this, r.resultCode, d)
+            else log("Phone-audio streaming cancelled.")
+        }
+    private val capturePermLauncher =
+        registerForActivityResult(ActivityResultContracts.RequestPermission()) { ok ->
+            if (ok) launchProjection() else log("Phone-audio capture needs the microphone permission.")
+        }
+    private fun launchProjection() {
+        val mpm = getSystemService(MEDIA_PROJECTION_SERVICE) as android.media.projection.MediaProjectionManager
+        projectionLauncher.launch(mpm.createScreenCaptureIntent())
+    }
+    internal fun streamPhoneAudio() {
+        if (android.os.Build.VERSION.SDK_INT < android.os.Build.VERSION_CODES.Q) { log("Needs Android 10 or newer."); return }
+        if (checkSelfPermission(android.Manifest.permission.RECORD_AUDIO) != android.content.pm.PackageManager.PERMISSION_GRANTED)
+            capturePermLauncher.launch(android.Manifest.permission.RECORD_AUDIO)
+        else launchProjection()
+    }
+
     internal val micPermLauncher =
         registerForActivityResult(ActivityResultContracts.RequestPermission()) { ok ->
             if (ok) CompanionService.audio(this, "mic") else log("Microphone permission denied.")
@@ -552,9 +576,27 @@ class MainActivity : AppCompatActivity() {
             .show()
     }
 
+    private val TXPOWER_RE = Regex("""^(?:OK )?TXPOWER \+?(-?\d+)DBM""")
     private val NAME_RE = Regex("""^(?:OK )?NAME (.+?)(?: \(phone sees.*)?$""")
 
+    /** Pager is in AUDIO RX (from its replies), for "Find carrier". */
+    @Volatile internal var rxActive = false
+    internal var musicModeSpin: android.widget.Spinner? = null
+    private val AUDIO_MODE_RE = Regex("""^(?:OK )?AUDIO MODE[ =](NFM|WIDE|WFM)""")
+    internal fun isListeningUi() = rxActive
+
     private fun handleLine(line: String) {
+        AUDIO_MODE_RE.find(line)?.let { m ->
+            val i = listOf("NFM", "WIDE", "WFM").indexOf(m.groupValues[1])
+            musicModeSpin?.let { sp -> if (i >= 0 && sp.selectedItemPosition != i) sp.setSelection(i) }
+        }
+        if (line.startsWith("OK AUDIO RX ")) rxActive = true
+        else if (line.startsWith("OK AUDIO STOP") || line.startsWith("OK AUDIO STREAM") ||
+                 line.startsWith("OK AUDIO TONE") || line.startsWith("OK AUDIO PLAY")) rxActive = false
+        TXPOWER_RE.find(line)?.let { m ->
+            val i = TXPOWER_DBM.indexOf(m.groupValues[1].toInt())
+            if (i >= 0) runOnUiThread { txPowerSpinner.setSelection(i) }
+        }
         NAME_RE.find(line)?.let { m ->
             val n = m.groupValues[1]
             svcPrefs.edit().putString(CompanionService.PREF_NAME, n).apply()
@@ -853,6 +895,8 @@ class MainActivity : AppCompatActivity() {
     private fun autoRead() = autoSend(
         { send("STATUS", silent = true) },
         { send("NAME", silent = true) },
+        { send("TXPOWER", silent = true) },
+        { send("AUDIO MODE", silent = true) },
         { send("PIN", silent = true) },
         { send("HIST 5", silent = true) },
         { collectingRics = true; ricsBox.removeAllViews(); send("RICS", silent = true) },

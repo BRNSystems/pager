@@ -3,6 +3,86 @@
 Notable behaviour changes. Hardware/MCU/radio sourcing research lives in
 `docs/HARDWARE_RESEARCH.md`.
 
+## Global radio settings, granular TX power
+
+- **Global TX power** (`TXPOWER`, NVS): 8 calibrated steps from −30 to
+  +10 dBm, per band. POCSAG send, OOK replay/codes/brute, packet TX and
+  music/walkie all use it; before, POCSAG/OOK were fixed at +10 dBm and
+  music had its own LOW/MID/HIGH. `AUDIO PWR` is kept as an alias. A new
+  **TX POWER** item sits in the on-device main menu (now 13 items).
+- **Fixed CC1101 burst SPI.** Header and data went out as two SPI
+  transactions, and CSn rising in between ended the burst, so the CC1101
+  read the first data byte as a new address. PATABLE writes therefore
+  never set the power. The −20 dBm byte 0x0E became "FREQ1 = 0" and moved
+  the carrier by MHz, which is why audio at −20 dBm was silent. The same
+  bug broke packet-mode (`RFPKT`) FIFO reads/writes and rfcat PATABLE
+  writes. OOK/POCSAG had their own correct writes.
+- **More reliable Bluetooth connecting:**
+  - The pager no longer hangs up when encryption fails. A stale bond (keys
+    lost by a reflash or NVS erase) used to loop forever.
+  - The app removes such a stale bond after two failed setups and re-pairs.
+  - The app waits 350 ms after scanning before connecting (avoids 133),
+    connects on the 1M PHY, and starts over after a 20 s setup watchdog
+    (it waits while a PIN entry is in progress).
+  - It no longer crashes a GATT callback on connect (GPS start on a binder
+    thread).
+- **Audio mode handling:**
+  - The audio mode is saved, except WFM (~180 kHz), which always reverts
+    to NFM on reboot.
+  - The app's mode selector applies to the pager immediately.
+  - NFM/WIDE PDM goes 500 kHz → 1 MHz: the CC1101's ±dev hopping leaves a
+    faint noise pedestal of about ±fs/2 around the carrier, and its level
+    falls with fs³ (≈ 9 dB lower).
+- **Smooth streaming:**
+  - The app's GATT I/O runs on its own high-priority thread, not the UI
+    thread.
+  - Streams back-pressure on the link backlog instead of dropping the
+    oldest frames (heard as speed-ups).
+  - The pager caps re-buffering at half its buffer.
+  - The audio mode is saved on the pager. A silent revert to NFM played
+    16/32 kHz audio at half speed, and the phone now also resamples to the
+    rate the pager confirms.
+- **WFM TX at half speed fixed:** the sample ISR writes the SDM duty
+  register directly (the driver call took a spinlock). `AUDIO STATUS` shows
+  the measured `ISR=` rate.
+- **Stream pacing follows the pager's buffer** (`OK AUDIO STREAM … BUF <ms>`),
+  which fixes WFM drops.
+- **RX at 32 kHz, CIC2 to 8 kHz PCM8,** with phone de-emphasis. NimBLE logs
+  are at WARN (INFO per notification starved the CPU).
+- The buzzer speaker always boots OFF.
+- **Carrier finder and autotune:**
+  - `AUDIO SCAN [kHz]`: RSSI sweep that retunes to the carrier.
+  - `AUDIO AUTOTUNE`: duty-based fine tuning.
+  - App buttons, plus squelch and autotune selectors. The listen settings
+    are saved in NVS.
+- **Experimental buzzer speaker** (`AUDIO SPK`) and buzzer-only playback
+  with no RF (`AUDIO LOCAL`).
+- **Audio RX squelch and tuning aid:**
+  - `AUDIO SQL AUTO|OFF|<dBm>` (auto = learned floor + 10 dB, smoothed,
+    400 ms hang). The empty channel no longer streams hiss.
+  - Slicer duty meter: 50 % = centred.
+  - The CC1101 AFC is now off by default for listening (it drifted to
+    −14 kHz on noise); `AUDIO AFC ON` re-enables it.
+- **PCM 8-bit stream codec** (`AUDIO STREAM … PCM8`, app codec setting):
+  2× data, no ADPCM artefacts. It is the transmitter's real ceiling, and
+  applies to every phone source and to uploads (8-bit PCM WAV).
+- **Phone-audio streaming** (Android 10+ AudioPlaybackCapture): stream
+  whatever any app plays.
+- **Mic AGC** with a limiter (or a fixed boost): mic/walkie used to be very
+  quiet.
+- `TXPOWER RAW <0xNN>|OFF`: PATABLE calibration override (not saved).
+  `TXPOWER` also prints the PA byte in use.
+- **Automatic fast BLE** on bulk traffic (≥ 3 KB/s either way: uploads,
+  file lists, logs, captures, streams), on both the pager and the phone.
+  It relaxes after 3 s of quiet. Shown as `FAST(AUTO)` in `AUDIO STATUS`.
+- **Music/walkie follow the global FREQ.** `AUDIO FREQ <MHz>` is an
+  optional override, `AUDIO FREQ GLOBAL` clears it.
+- **App radio bar = the global settings:** frequency (now with a 434.50
+  walkie entry), modulation mode and TX power. A pick applies at once, and
+  *Re-send* re-applies all three. The power selector moved out of the Music
+  tab; its frequency field is now an optional override. The frequency
+  analyzer uses the radio-bar frequency when its center is blank.
+
 ## Audio modes, faster BLE, headless pairing, multiple pagers
 
 ### Firmware

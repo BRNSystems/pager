@@ -30,3 +30,7 @@ CONFIG_ESP_MAIN_TASK_STACK_SIZE=8192
 
 # Console on the native USB-Serial/JTAG link, bidirectional (serial command console + rfcat bridge read from it)
 CONFIG_ESP_CONSOLE_USB_SERIAL_JTAG=y
+
+# NimBLE INFO logs one line per notification: at audio rates that
+# alone starves the CPU (task watchdog). Warnings and errors only.
+CONFIG_BT_NIMBLE_LOG_LEVEL_WARNING=y

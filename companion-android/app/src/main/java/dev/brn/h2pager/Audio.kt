@@ -73,12 +73,43 @@ class ImaEncoder {
     }
 }
 
+/** Mic level control: Android's voice path peaks around -20 dBFS, which
+ *  only uses ~10 % of the FM deviation. [gainDb] < 0 = automatic (fast
+ *  attack, slow release, up to +24 dB, noise gate so silence isn't pumped
+ *  up into hiss); else a fixed boost. A soft limiter keeps peaks below
+ *  full scale either way. */
+class MicAgc(@Volatile var gainDb: Int = -1) {
+    private var gain = 4f
+    private var env = 0f
+    fun process(buf: ShortArray, n: Int) {
+        val fixed = gainDb >= 0
+        val g0 = if (fixed) Math.pow(10.0, gainDb / 20.0).toFloat() else 0f
+        for (i in 0 until n) {
+            val x = buf[i].toFloat()
+            val a = kotlin.math.abs(x)
+            env = if (a > env) env + 0.05f * (a - env) else env + 0.0005f * (a - env)
+            if (!fixed) {
+                val target = when {
+                    env < 120f -> gain                                     // gate: hold in silence
+                    else -> (0.5f * 32767f / env).coerceIn(1f, 16f)        // aim for ~-6 dBFS
+                }
+                gain += (if (target < gain) 0.01f else 0.0002f) * (target - gain)
+            }
+            var y = x * (if (fixed) g0 else gain) / 32767f
+            y = if (y > 0.7f) 0.7f + 0.3f * kotlin.math.tanh((y - 0.7f) / 0.3f)      // soft limit
+                else if (y < -0.7f) -0.7f + 0.3f * kotlin.math.tanh((y + 0.7f) / 0.3f) else y
+            buf[i] = (y * 32767f).toInt().coerceIn(-32768, 32767).toShort()
+        }
+    }
+}
+
 /** Streams 8 kHz ADPCM to the pager on its own thread, paced in real time. */
 class AudioTxStreamer(
     private val context: Context,
     private val frameBytes: () -> Int,             // BLE payload size (MTU - 3)
     private val sendFrame: (ByteArray) -> Unit,
     private val onLog: (String) -> Unit,
+    private val backlog: () -> Int = { 0 },        // frames queued in the BLE link
 ) {
     @Volatile private var running = false
     private var thread: Thread? = null
@@ -86,23 +117,46 @@ class AudioTxStreamer(
 
     /** Stream sample rate: 8000 NFM, 16000 WIDE, 32000 WFM (matches AUDIO MODE). */
     @Volatile var rate = 8000
+    /** true = raw signed 8-bit PCM frames (max quality, 2x data), false = IMA-ADPCM. */
+    @Volatile var pcm8 = false
+    private var dither = 22222
+    /** Mic boost in dB, -1 = automatic (see [MicAgc]). */
+    val agc = MicAgc()
     /** Frames go out only after the pager answered "OK AUDIO STREAM" (it
      *  drops anything that arrives before its transmitter is up). */
     @Volatile private var armed = false
     @Volatile private var leadMs = 300
+    /** Pager jitter-buffer size in ms (from "OK AUDIO STREAM … BUF n"). */
+    @Volatile private var bufMs = 1000
     @Volatile private var dropFrames = 0
     @Volatile private var pacing = false
 
     /** [send] false = record only (no TX); [recordTo] = also save a WAV. */
     fun startMic(send: Boolean = true, recordTo: java.io.File? = null, rate: Int = 8000) {
-        this.rate = rate; armed = !send; start("mic") { mic(send, recordTo) }
+        this.rate = rate; armed = !send; fix = null; outRate = rate; start("mic") { mic(send, recordTo) }
     }
-    fun startFile(uri: Uri, rate: Int = 8000) { this.rate = rate; armed = false; start("file") { file(uri) } }
+    /** Whatever the phone is playing (Android 10+, AudioPlaybackCapture).
+     *  Apps that opt out of capture (some DRM/streaming apps) stay silent. */
+    fun startCapture(projection: android.media.projection.MediaProjection, rate: Int = 8000) {
+        this.rate = rate; armed = false; fix = null; outRate = rate; start("capture") { capture(projection) }
+    }
+    fun startFile(uri: Uri, rate: Int = 8000) { this.rate = rate; armed = false; fix = null; outRate = rate; start("file") { file(uri) } }
 
     /** Pager accepted the stream at [pagerRate] Hz. */
-    fun arm(pagerRate: Int) {
-        if (pagerRate != rate) onLog("Pager streams at $pagerRate Hz but the phone encodes $rate Hz: press Apply in Music settings.")
-        t0 = System.nanoTime(); sentSamples = 0; leadMs = 300; armed = true
+    /** The pager's actual playback rate; if it differs from what the source
+     *  produces ([rate]), [push] resamples so speed and pitch stay right. */
+    @Volatile private var outRate = 8000
+    @Volatile private var fix: Resampler? = null
+
+    fun arm(pagerRate: Int, pagerBufMs: Int = 0) {
+        outRate = pagerRate
+        fix = if (pagerRate != rate) Resampler(pagerRate) else null
+        if (pagerRate != rate) onLog("Pager plays ${pagerRate / 1000} kHz (mode ${when (pagerRate) { 16000 -> "WIDE"; 32000 -> "WFM"; else -> "NFM" }}), " +
+            "source is ${rate / 1000} kHz: converting. Pick the mode in Music if that's not what you wanted.")
+        bufMs = if (pagerBufMs > 0) pagerBufMs else 700           // older firmware: no BUF field
+        t0 = System.nanoTime(); sentSamples = 0; leadMs = bufMs * 45 / 100; armed = true
+        if (pagerBufMs in 1..399) onLog("Pager buffer only $pagerBufMs ms at ${pagerRate / 1000} kHz (low memory): " +
+            "keep the phone close; drops are likely.")
     }
     fun disarm() { armed = false }
 
@@ -111,9 +165,11 @@ class AudioTxStreamer(
      *  creeps up because the two clocks differ). */
     fun onFill(ms: Int) {
         if (pacing) {
-            if (ms < 150) leadMs = min(800, leadMs + 30)
-            else if (ms > 400) leadMs = max(120, leadMs - 30)
-        } else if (ms > 500) dropFrames = 1
+            // Keep the pager's buffer 30-60 % full; never lead past 70 % of it.
+            val lo = bufMs * 3 / 10; val hi = bufMs * 6 / 10
+            if (ms < lo) leadMs = min(bufMs * 7 / 10, leadMs + 20)
+            else if (ms > hi) leadMs = max(bufMs / 5, leadMs - 20)
+        } else if (ms > bufMs * 7 / 10) dropFrames = 1
     }
 
     fun stop() {
@@ -148,27 +204,45 @@ class AudioTxStreamer(
             if (!pace) return                       // mic: nothing to keep yet
             while (running && !armed) Thread.sleep(10)
         }
-        if (pendingLen + n > pending.size) pending = pending.copyOf(max(pending.size * 2, pendingLen + n))
-        System.arraycopy(samples, 0, pending, pendingLen, n)
-        pendingLen += n
+        val rs = fix
+        val src = if (rs != null) rs.process(samples.copyOf(n), rate) else samples
+        val m = if (rs != null) src.size else n
+        if (pendingLen + m > pending.size) pending = pending.copyOf(max(pending.size * 2, pendingLen + m))
+        System.arraycopy(src, 0, pending, pendingLen, m)
+        pendingLen += m
         val data = min(max(frameBytes() - 4, 16), 240)
-        val per = 1 + 2 * data
+        val per = if (pcm8) min(max(frameBytes(), 20), 244) else 1 + 2 * data
         var off = 0
         while (running && pendingLen - off >= per) {
             if (pace) {
                 while (running) {
-                    val playedSamples = (System.nanoTime() - t0) * rate / 1_000_000_000L
-                    if (sentSamples - playedSamples < leadMs.toLong() * rate / 1000) break
+                    val playedSamples = (System.nanoTime() - t0) * outRate / 1_000_000_000L
+                    if (sentSamples - playedSamples < leadMs.toLong() * outRate / 1000) break
                     Thread.sleep(3)
                 }
             }
+            // Back-pressure: if the radio link is behind, wait instead of
+            // queueing (the link used to drop the oldest frames = skips).
+            while (running && backlog() >= 6) Thread.sleep(2)
             if (dropFrames > 0) { dropFrames--; off += per; continue }   // clock-drift trim
-            sendFrame(enc.encodeFrame(pending, off, data))
+            sendFrame(if (pcm8) pcm8Frame(pending, off, per) else enc.encodeFrame(pending, off, data))
             sentSamples += per
             off += per
         }
         System.arraycopy(pending, off, pending, 0, pendingLen - off)
         pendingLen -= off
+    }
+
+    /** 16-bit → signed 8-bit with TPDF dither (masks the 8-bit staircase). */
+    private fun pcm8Frame(src: ShortArray, off: Int, n: Int): ByteArray {
+        val out = ByteArray(n)
+        for (i in 0 until n) {
+            dither = dither * 1103515245 + 12345; val r1 = (dither ushr 16) and 0xFF
+            dither = dither * 1103515245 + 12345; val r2 = (dither ushr 16) and 0xFF
+            val v = (src[off + i] + (r1 - r2)) shr 8
+            out[i] = v.coerceIn(-128, 127).toByte()
+        }
+        return out
     }
 
     // ── mic ─────────────────────────────────────────────────────────────
@@ -193,6 +267,7 @@ class AudioTxStreamer(
                 if (n > 0) {
                     val out = rs?.process(buf.copyOf(n), capRate) ?: buf
                     val m = if (rs != null) out.size else n
+                    agc.process(out, m)
                     wav?.write(out, m)
                     if (send) push(out, m, pace = false)
                 }
@@ -201,6 +276,33 @@ class AudioTxStreamer(
             rec.stop(); rec.release()
             wav?.let { it.close(); onLog("Saved ${it.file.name} (${it.seconds} s)") }
         }
+    }
+
+    // ── phone output (AudioPlaybackCapture) ─────────────────────────────
+    @SuppressLint("MissingPermission", "NewApi")
+    private fun capture(projection: android.media.projection.MediaProjection) {
+        val capRate = 48000
+        val cfg = android.media.AudioPlaybackCaptureConfiguration.Builder(projection)
+            .addMatchingUsage(android.media.AudioAttributes.USAGE_MEDIA)
+            .addMatchingUsage(android.media.AudioAttributes.USAGE_GAME)
+            .addMatchingUsage(android.media.AudioAttributes.USAGE_UNKNOWN)
+            .build()
+        val fmt = AudioFormat.Builder().setSampleRate(capRate)
+            .setChannelMask(AudioFormat.CHANNEL_IN_MONO).setEncoding(AudioFormat.ENCODING_PCM_16BIT).build()
+        val min = AudioRecord.getMinBufferSize(capRate, AudioFormat.CHANNEL_IN_MONO, AudioFormat.ENCODING_PCM_16BIT)
+        val rec = AudioRecord.Builder().setAudioFormat(fmt).setBufferSizeInBytes(max(min, 16384))
+            .setAudioPlaybackCaptureConfig(cfg).build()
+        val rs = Resampler(rate)
+        val buf = ShortArray(1024)
+        resetPacing()
+        rec.startRecording()
+        onLog("Phone audio → pager streaming (${rate / 1000} kHz ADPCM). Play something in any app.")
+        try {
+            while (running) {
+                val n = rec.read(buf, 0, buf.size)
+                if (n > 0) { val out = rs.process(buf.copyOf(n), capRate); push(out, out.size, pace = false) }
+            }
+        } finally { rec.stop(); rec.release() }
     }
 
     // ── file (anything MediaCodec decodes) ──────────────────────────────
@@ -324,6 +426,31 @@ fun convertToImaWav(context: Context, uri: Uri, rate: Int = 8000, maxSeconds: In
     return hdr.array() + bytes
 }
 
+/** Whole file → mono unsigned 8-bit PCM .wav at [rate] (2x ADPCM size:
+ *  8/16/32 KB per second). Best quality the pager can play. */
+fun convertToPcm8Wav(context: Context, uri: Uri, rate: Int = 8000, maxSeconds: Int = 900): ByteArray {
+    val body = java.io.ByteArrayOutputStream()
+    var total = 0L
+    var d = 12345
+    decodeTo(context, uri, rate, { total < maxSeconds.toLong() * rate }) { pcm ->
+        total += pcm.size
+        val b = ByteArray(pcm.size)
+        for (i in pcm.indices) {
+            d = d * 1103515245 + 12345; val r1 = (d ushr 16) and 0xFF
+            d = d * 1103515245 + 12345; val r2 = (d ushr 16) and 0xFF
+            b[i] = (((pcm[i] + (r1 - r2)) shr 8).coerceIn(-128, 127) + 128).toByte()
+        }
+        body.write(b)
+    }
+    val bytes = body.toByteArray()
+    val hdr = java.nio.ByteBuffer.allocate(44).order(ByteOrder.LITTLE_ENDIAN)
+    hdr.put("RIFF".toByteArray()).putInt(36 + bytes.size).put("WAVE".toByteArray())
+    hdr.put("fmt ".toByteArray()).putInt(16).putShort(1).putShort(1).putInt(rate).putInt(rate)
+        .putShort(1).putShort(8)
+    hdr.put("data".toByteArray()).putInt(bytes.size)
+    return hdr.array() + bytes
+}
+
 /** Plays the pager's 1-bit RX stream (16 kHz, MSB first). */
 class RxAudioPlayer {
     private var track: AudioTrack? = null
@@ -356,7 +483,40 @@ class RxAudioPlayer {
         val w = wav; wav = null; w?.close(); return w?.file
     }
 
-    fun feed(bits: ByteArray) {
+    /** Pager sends 8 kHz PCM8 (new firmware, "OK AUDIO RX … PCM8") or the
+     *  old 16 kHz 1-bit stream. */
+    @Volatile var pcm8 = true
+    private var de = 0f
+    private var hpY = 0f
+    private var hpX = 0f
+    private var prev = 0f
+
+    fun feed(data: ByteArray) { if (pcm8) feedPcm8(data) else feedBits(data) }
+
+    /** 8 kHz PCM8 → 16 kHz: 750 µs de-emphasis (undoes the handheld's
+     *  pre-emphasis and cuts FM hiss, which rises with frequency), 300 Hz
+     *  high-pass (CTCSS/DC), 2x linear upsample, soft clip. */
+    private fun feedPcm8(data: ByteArray) {
+        val t = track ?: return
+        val out = ShortArray(data.size * 2)
+        var o = 0
+        for (b in data) {
+            val x = b / 128f
+            de += 0.1535f * (x - de)                 // 750 µs at 8 kHz
+            val y = de - hpX + 0.79f * hpY           // ~300 Hz high-pass
+            hpX = de; hpY = y
+            var v = y * 5f                           // de-emphasis costs ~14 dB at 1 kHz
+            v = if (v > 0.8f) 0.8f + 0.2f * kotlin.math.tanh((v - 0.8f) / 0.2f)
+                else if (v < -0.8f) -0.8f + 0.2f * kotlin.math.tanh((v + 0.8f) / 0.2f) else v
+            out[o++] = (((prev + v) * 0.5f) * 32000f).toInt().coerceIn(-32768, 32767).toShort()
+            out[o++] = (v * 32000f).toInt().coerceIn(-32768, 32767).toShort()
+            prev = v
+        }
+        t.write(out, 0, out.size, AudioTrack.WRITE_NON_BLOCKING)
+        wav?.write(out, out.size)
+    }
+
+    private fun feedBits(bits: ByteArray) {
         val t = track ?: return
         val out = ShortArray(bits.size * 8)
         var o = 0

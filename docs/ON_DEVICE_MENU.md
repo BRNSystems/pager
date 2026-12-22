@@ -23,7 +23,7 @@ actions (e.g. deleting a file).
 
 Hold BOOT from any screen to open it. Most-used items come first, and the
 cursor stays where you left it, so getting back to the last tool is a
-single hold. The title shows `MENU n/12`.
+single hold. The title shows `MENU n/13`.
 
 1. **LIVE DISPLAY** — the live pager screen.
 2. **RF TOOLS** — the SubGHz tool screen (`UI_RF`, below); reopens on the
@@ -32,14 +32,15 @@ single hold. The title shows `MENU n/12`.
    preset (OOK650/OOK270/FSK9K6/FSK2K4/GFSK9K9/POCSAG) straight from the
    menu. It stays in sync with the phone's `RFPRESET`.
 4. **FREQ &lt;n&gt; MHZ** — the tuning screen (`UI_TUNE`).
-5. **MUSIC (NFM TX)** — music / audio screen (`UI_AUDIO`, below).
-6. **PAGE TX PRESETS** — the POCSAG transmit screen (`UI_TX`).
-7. **MESSAGE HISTORY** — decoded messages (`UI_HISTORY`).
-8. **FILTER: MY RIC / ALL RIC**
-9. **MY RIC &lt;n&gt;**
-10. **SLEEP: ON / OFF (USB)**
-11. **BLE: …**
-12. **BACK** — return to the screen the menu was opened from.
+5. **TX POWER &lt;n&gt;DBM**: hold to step the **global** TX power through −30/−20/−15/−10/0/+5/+7/+10 dBm. Every transmitter uses it (POCSAG send, OOK replay/codes/brute, packet TX, music/walkie). Saved in NVS.
+6. **MUSIC (NFM TX)** — music / audio screen (`UI_AUDIO`, below).
+7. **PAGE TX PRESETS** — the POCSAG transmit screen (`UI_TX`).
+8. **MESSAGE HISTORY** — decoded messages (`UI_HISTORY`).
+9. **FILTER: MY RIC / ALL RIC**
+10. **MY RIC &lt;n&gt;**
+11. **SLEEP: ON / OFF (USB)**
+12. **BLE: …**
+13. **BACK** — return to the screen the menu was opened from.
 
 ## RF TOOLS (`UI_RF`)
 

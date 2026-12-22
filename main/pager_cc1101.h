@@ -67,6 +67,36 @@ int pager_cc1101_rssi_dbm(void);
  * the rest of this firmware, but the full burst write is exposed. */
 void pager_cc1101_set_patable(const uint8_t table[8]);
 
+/* ---- Global TX power, used by every transmit path (POCSAG send, OOK
+ * replay/brute/codes, packet TX, music/walkie). The CC1101 datasheet's
+ * calibrated PATABLE steps, picked per band (315/433/868/915 MHz). The
+ * rfcat bridge is the exception: its host writes PATABLE itself. */
+typedef enum {
+    PAGER_TXPWR_M30 = 0,  /* -30 dBm, 1 uW   */
+    PAGER_TXPWR_M20,      /* -20 dBm, 10 uW  */
+    PAGER_TXPWR_M15,      /* -15 dBm, 32 uW  */
+    PAGER_TXPWR_M10,      /* -10 dBm, 0.1 mW */
+    PAGER_TXPWR_0,        /*   0 dBm, 1 mW   */
+    PAGER_TXPWR_P5,       /*  +5 dBm, 3.2 mW */
+    PAGER_TXPWR_P7,       /*  +7 dBm, 5 mW   */
+    PAGER_TXPWR_P10,      /* +10 dBm, 10 mW  (chip maximum) */
+    PAGER_TXPWR_COUNT
+} pager_txpower_t;
+
+void pager_txpower_set(pager_txpower_t p);
+pager_txpower_t pager_txpower_get(void);
+int pager_txpower_dbm(pager_txpower_t p);
+const char *pager_txpower_name(pager_txpower_t p);        /* "+10DBM" */
+/* "-30".."10" / "+7" / "7DBM", or LOW|MID|HIGH|MAX (= -10/0/+10/+10). */
+pager_txpower_t pager_txpower_parse(const char *s);
+/* PATABLE byte for the global power at freq_hz (0 = last tuned frequency). */
+uint8_t pager_txpower_pa_byte(uint32_t freq_hz);
+/* Calibration: force this PATABLE byte for every transmitter (0 = off,
+ * back to the table). For boards whose PA matching makes a table step
+ * misbehave: probe bytes with an SDR, then use the one that works. */
+void pager_txpower_set_raw(uint8_t pa);
+uint8_t pager_txpower_raw(void);
+
 /* CC1101 frequency word: FREQ = RF * 2^16 / crystal. Returns the actual
  * (rounded) frequency applied. Does not touch MCSM/strobes. */
 uint32_t cc1101_set_frequency(uint32_t frequency_hz);

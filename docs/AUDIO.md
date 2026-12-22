@@ -53,6 +53,116 @@ bandwidth, so the phone decodes those formats and sends ADPCM.
 - The audio timer now runs at 8 MHz. Before, at 1 MHz, 16 kHz played at
   16.13 kHz (0.8 % fast).
 
+### Listening (AUDIO RX): squelch, tuning, AFC
+
+The slicer (GDO0) is sampled at `AUDIO RXOS` (default 32 kHz; 64 k+ starves
+the CPU next to BLE) and CIC2-decimated to 8 kHz PCM8 for the phone
+(`OK AUDIO RX <Hz> PCM8 8000 …`). The phone applies 750 µs de-emphasis and
+a 300 Hz high-pass. `AUDIO RXDR <baud>` (default 100 k) changes the CC1101
+data-rate setting used in RX, for experimenting with the demodulator's
+post-filter.
+
+The CC1101 has no FM audio output. Listening sends its 1-bit data slicer
+("above or below the tuned frequency") and the phone low-passes it, so
+speech comes out hard-clipped but intelligible. An empty channel would be
+full-scale hiss, so there is a squelch:
+
+- `AUDIO SQL` reports RSSI, the learned noise floor, open/closed and the
+  slicer **duty**.
+- `AUDIO SQL AUTO` (default) opens 10 dB above the learned floor, using
+  smoothed RSSI and a 400 ms hang.
+- `AUDIO SQL <dBm>` sets a fixed threshold; `AUDIO SQL OFF` keeps it always
+  open.
+- The pager prints `AUDIO SQL OPEN/CLOSED` lines; the closing line includes
+  the duty.
+
+**Duty ≈ 50 % means the transmitter is centred.** Near 0 % or 100 %, the
+carrier is off by more than the deviation: crystal error is typically
+±5–10 kHz at 434 MHz, while NFM deviation is ±2.5 kHz. Retune with
+`AUDIO FREQ <MHz>` in ~1 kHz steps until the duty sits near 50 %.
+
+`AUDIO AFC ON` keeps the chip's automatic frequency correction (±14 kHz) on
+from the next `AUDIO RX` and reports the measured offset. It's a diagnostic
+only: the loop tracks out the voice itself. It is off by
+default: on an empty channel the loop drifts to its −14 kHz stop, which put
+real signals off-centre and left only noise.
+
+### Finding the carrier, autotune
+
+- **`AUDIO SCAN [60-100 kHz]`** (app: *Find carrier ±60k*, *Wide scan
+  ±100k*) starts RX if needed and works in two stages. Key the other radio
+  while it scans.
+  1. **Coarse:** a 2 kHz-step RSSI sweep, three passes. The 58 kHz filter
+     makes a ~60 kHz hill, so the sweep spans at least ±60 kHz and the
+     centre is the midpoint of the −6 dB edges. The peak must be ≥ 6 dB
+     above off-channel reference bins (±150/200 kHz).
+  2. **Fine:** it parks there with the CC1101 FOC freshly enabled and
+     averages FREQEST (~1.6 kHz resolution).
+
+  It reports `FOUND <Hz> … COARSE <Hz> FINE <±Hz>` and listens there.
+- **`AUDIO AUTOTUNE ON|OFF`** (default **off**, saved; on voice it made things worse): at the start of each
+  transmission it runs the CC1101 FOC for 150 ms and averages FREQEST.
+  Speech averages out and the carrier offset stays. The result is folded
+  into FSCTRL0 (max ±24 kHz) and the FOC is switched off again. Readings
+  near the ±14.5 kHz FOC stop are ignored. Prints
+  `AUDIO TUNE <trim> HZ (measured …)`.
+
+  The FOC is a packet-data loop with a sub-millisecond time constant. Left
+  on during FM voice it tracks the speech and cancels it, leaving noise only.
+  That's also why `AUDIO AFC ON` (FOC always on) is only a diagnostic.
+- The squelch setting (`AUDIO SQL`) is saved too. Auto squelch uses the
+  slow average of the closed-channel RSSI as its floor, because this
+  board's own noise ripples ~10 dB.
+
+### Pager buzzer as a speaker (experimental)
+
+- **`AUDIO SPK OFF|RX|TX|ON [1-4]`** (always **off** after reboot; only the volume is saved): the piezo on GPIO22 gets a
+  second SDM (PDM) channel, and the piezo acts as the low-pass filter.
+  - RX: hear `AUDIO RX` on the pager itself, squelched.
+  - TX: monitor what's being sent.
+  - It's loud near the ~2.7 kHz resonance and thin elsewhere; voice is
+    intelligible close up.
+  - Normal beeps are suppressed while it's in use.
+- **`AUDIO LOCAL ON|OFF`** (not saved): tones, songs, files and streams play
+  on the buzzer only. The radio stays idle, so no RF is sent and no SRD
+  checks apply. The app's *Test locally* button does this with a 1 kHz tone.
+
+### Codec and the quality ceiling
+
+`AUDIO STREAM [VOICE] [PCM8]`: frames are IMA-ADPCM (4-bit, default) or raw
+signed 8-bit PCM. The app's codec setting applies to everything from the
+phone: song streams, mic, walkie, phone-audio capture and uploads (uploads
+become 8-bit PCM WAVs).
+
+| | NFM 8 kHz | Wide 16 kHz | WFM 32 kHz |
+|---|---|---|---|
+| ADPCM | 4 KB/s | 8 KB/s | 16 KB/s |
+| PCM 8-bit | 8 KB/s | 16 KB/s | 32 KB/s |
+
+**Why not CD/DVD quality:**
+- The PDM modulator takes 8-bit levels, about 48 dB SNR, so 16-bit samples
+  gain nothing.
+- FM receivers stop at ~15 kHz (WFM) or ~3 kHz (NFM).
+- FM stereo needs a 38 kHz subcarrier, which means ~128 kHz updates; the
+  ESP32-H2 can't do that reliably next to BLE.
+
+**WFM + PCM 8-bit is the ceiling,** roughly mono FM-radio quality.
+
+### Phone-audio streaming
+
+**Music → Stream phone audio** sends whatever the phone plays, using
+Android 10+ AudioPlaybackCapture. Android asks once per session to allow
+recording/casting (the MediaProjection consent), and the service switches to
+the mediaProjection foreground type. Apps that opt out of capture (some
+DRM/streaming apps) come through silent. The phone keeps playing locally as
+well.
+
+### Mic level
+
+There is an AGC by default: up to +24 dB, aiming for about −6 dBFS, with a
+noise gate and a soft limiter. You can pick a fixed +0…+24 dB instead
+(Music → Mic level).
+
 ### Streaming / upload link
 
 - **Fast link:** for streams, uploads and RX the pager asks for a 7.5–15 ms
@@ -75,11 +185,31 @@ bandwidth, so the phone decodes those formats and sends ADPCM.
 
 ## Legal / power
 
-| Setting | PATABLE | ≈ Power (conducted) | Typical range |
+TX power is **global**: `TXPOWER <dBm>`, the phone's radio bar, or MENU →
+TX POWER. Every transmitter uses it. `AUDIO PWR` is kept as an alias. The
+levels are the CC1101 datasheet's calibrated PATABLE steps, picked per band
+(315/433/868/915 MHz):
+
+| dBm | mW | 433 MHz PATABLE | Typical NFM range to a handheld |
 |---|---|---|---|
-| `LOW` (default) | 0x0E | −20 dBm (0.01 mW) | a room to a garden |
-| `MID` | 0x60 | 0 dBm (1 mW) | a building |
-| `HIGH` | 0xC0 | +10 dBm (10 mW) | hundreds of metres |
+| −30 | 0.001 | 0x12 | same desk |
+| −20 | 0.01 | 0x0E | same room |
+| −15 | 0.03 | 0x1D | a few rooms |
+| −10 | 0.1 | 0x34 | house / garden |
+| 0 | 1 | 0x60 | a building, ~100 m outdoors |
+| +5 | 3.2 | 0x84 | a few hundred m |
+| +7 | 5 | 0xC8 | |
+| +10 (default) | 10 | 0xC0 | up to ~1 km line of sight |
+
+If you hear nothing even close by, check the frequency offset before the
+power. The CC1101's 26 MHz crystal is typically ±10–20 ppm, which is ±4–9 kHz
+at 434 MHz, enough to fall outside a 12.5 kHz NFM filter. Find the real
+carrier on an SDR, then set the frequency to match (FREQ / AUDIO FREQ take
+decimals).
+
+The **music/walkie frequency follows the global FREQ** (the phone's radio
+bar has a "434.50 MHz walkie (SRD voice)" entry). `AUDIO FREQ <MHz>` sets a
+music-only override, and `AUDIO FREQ GLOBAL` goes back to following FREQ.
 
 With the usual ¼-wave whip the e.r.p. is roughly the conducted power.
 

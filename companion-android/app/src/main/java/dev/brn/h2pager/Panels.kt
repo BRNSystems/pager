@@ -44,35 +44,69 @@ internal fun MainActivity.panel(block: LinearLayout.() -> Unit): View {
 
 internal val CC_PRESET_NAMES = arrayOf("OOK650","OOK270","FSK9K6","FSK2K4","GFSK9K9","POCSAG")
 
-// ── Radio bar: frequency + mode, pinned under the status bar ──────────
-@SuppressLint("SetTextI18n")
+// ── Radio bar: the GLOBAL radio settings, pinned under the status bar ──
+// Frequency, modulation mode and TX power apply to everything (capture,
+// replay, pager TX, music/walkie, scanners). Picking an entry applies it at
+// once; tabs no longer carry their own copies. Per-command overrides still
+// exist (e.g. AUDIO FREQ, RFCAP <ms> <MHz>) for power users.
+internal val TXPOWER_DBM = arrayOf(-30, -20, -15, -10, 0, 5, 7, 10)
+internal val TXPOWER_LABELS = arrayOf("TX −30 dBm (1 µW)", "TX −20 dBm (10 µW)", "TX −15 dBm (32 µW)",
+    "TX −10 dBm (0.1 mW)", "TX 0 dBm (1 mW)", "TX +5 dBm (3 mW)", "TX +7 dBm (5 mW)", "TX +10 dBm (10 mW, max)")
+
+@SuppressLint("SetTextI18n", "ClickableViewAccessibility")
 internal fun MainActivity.buildRadioBar(): View {
     val bar = LinearLayout(this).apply {
         orientation = LinearLayout.VERTICAL
         setPadding(dp(10), dp(4), dp(10), dp(6))
         setBackgroundColor(Color.parseColor("#11161d"))
     }
-    val FREQ_LABELS = arrayOf("433.92 MHz","433.50 MHz","315.00 MHz","868.35 MHz","915.00 MHz","Custom…")
-    freqSpinner = spin(FREQ_LABELS)
-    freqCustomField = field("MHz", InputType.TYPE_CLASS_NUMBER or InputType.TYPE_NUMBER_FLAG_DECIMAL)
-        .apply { visibility = View.GONE }
+    val FREQ_LABELS = arrayOf("433.92 MHz", "434.50 MHz walkie (SRD voice)", "433.50 MHz", "315.00 MHz",
+        "868.35 MHz", "915.00 MHz", "Custom…")
+    // Only react to the user's own picks, not to syncs from the pager.
+    var userPick = false
+    val touch = View.OnTouchListener { _, _ -> userPick = true; false }
+    fun applyFreq() { val f = freqMhz(); if (f.isNotEmpty()) send("FREQ $f") }
+
+    freqSpinner = spin(FREQ_LABELS).apply { setOnTouchListener(touch) }
+    freqCustomField = field("MHz, then ✓", InputType.TYPE_CLASS_NUMBER or InputType.TYPE_NUMBER_FLAG_DECIMAL)
+        .apply {
+            visibility = View.GONE
+            imeOptions = android.view.inputmethod.EditorInfo.IME_ACTION_DONE
+            setOnEditorActionListener { _, _, _ -> applyFreq(); false }
+        }
     freqSpinner.onItemSelectedListener = object : AdapterView.OnItemSelectedListener {
         override fun onItemSelected(p: AdapterView<*>?, v: View?, pos: Int, id: Long) {
-            freqCustomField.visibility = if (pos == FREQ_LABELS.lastIndex) View.VISIBLE else View.GONE
+            val custom = pos == FREQ_LABELS.lastIndex
+            freqCustomField.visibility = if (custom) View.VISIBLE else View.GONE
+            if (userPick && !custom) applyFreq()
+            userPick = false
         }
         override fun onNothingSelected(p: AdapterView<*>?) {}
     }
     val CC_LABELS = arrayOf("OOK 650k", "OOK 270k", "FSK 9.6k", "FSK 2.4k", "GFSK 9.99k", "POCSAG")
-    presetSpinner = spin(CC_LABELS).apply { setSelection(CC_PRESET_NAMES.lastIndex) }
-    bar.addView(hrow(
-        freqSpinner wt 1.3f,
-        presetSpinner wt 1.2f,
-        primaryBtn("Tune") {
-            val f = freqMhz()
-            if (f.isNotEmpty()) send("FREQ $f")
-            send("RFPRESET ${CC_PRESET_NAMES[presetSpinner.selectedItemPosition]}")
-        } wt 0.7f
-    ))
+    presetSpinner = spin(CC_LABELS).apply { setSelection(CC_PRESET_NAMES.lastIndex); setOnTouchListener(touch) }
+    presetSpinner.onItemSelectedListener = object : AdapterView.OnItemSelectedListener {
+        override fun onItemSelected(p: AdapterView<*>?, v: View?, pos: Int, id: Long) {
+            if (userPick) send("RFPRESET ${CC_PRESET_NAMES[pos]}")
+            userPick = false
+        }
+        override fun onNothingSelected(p: AdapterView<*>?) {}
+    }
+    txPowerSpinner = spin(TXPOWER_LABELS).apply { setSelection(TXPOWER_LABELS.lastIndex); setOnTouchListener(touch) }
+    txPowerSpinner.onItemSelectedListener = object : AdapterView.OnItemSelectedListener {
+        override fun onItemSelected(p: AdapterView<*>?, v: View?, pos: Int, id: Long) {
+            if (userPick) send("TXPOWER ${TXPOWER_DBM[pos]}")
+            userPick = false
+        }
+        override fun onNothingSelected(p: AdapterView<*>?) {}
+    }
+    bar.addView(hrow(freqSpinner wt 1.4f, presetSpinner wt 1f))
+    bar.addView(hrow(txPowerSpinner wt 1.4f, btn("Re-send") {
+        // re-apply all three (e.g. after the pager rebooted)
+        applyFreq()
+        send("RFPRESET ${CC_PRESET_NAMES[presetSpinner.selectedItemPosition]}")
+        send("TXPOWER ${TXPOWER_DBM[txPowerSpinner.selectedItemPosition]}")
+    } wt 1f))
     bar.addView(freqCustomField)
     return bar
 }
@@ -92,23 +126,51 @@ internal fun MainActivity.buildMusicPanel() = panel {
         "(HIGH) or 869.7–870 MHz at ≤5 mW (MID); below 434.040 only 1 mW (MID). " +
         "Music/songs/tones are excluded in all SRD bands, so keep those LOW, for bench tests only.", "#e3b341"))
 
-    val mFreq = field("MHz", InputType.TYPE_CLASS_NUMBER or InputType.TYPE_NUMBER_FLAG_DECIMAL).apply { setText("434.500") }
-    val pwrSpin = spin(arrayOf("LOW −20 dBm", "MID 0 dBm · 1 mW", "HIGH +10 dBm · 10 mW"))
+    // Frequency + TX power come from the radio bar (global). The field below
+    // is an optional music-only override; blank = follow the radio bar.
+    val mFreq = field("blank = radio bar freq", InputType.TYPE_CLASS_NUMBER or InputType.TYPE_NUMBER_FLAG_DECIMAL)
     // NFM: handhelds. WIDE: ~6 kHz audio in a 25 kHz channel (SDR / wide RX).
     // WFM: ~15 kHz audio, ±75 kHz — amateur licence / shielded bench only.
     val MODES = arrayOf("NFM" to 8000, "WIDE" to 16000, "WFM" to 32000)
     val devSpin = spin(arrayOf("NFM 8 kHz · 12.5 kHz ch", "Wide 16 kHz · 25 kHz ch", "WFM 32 kHz · ham/bench"))
+    musicModeSpin = devSpin                    // synced from the pager's "AUDIO MODE" reply
     getSharedPreferences(CompanionService.PREFS, android.content.Context.MODE_PRIVATE).getInt("audio_rate", 8000).let { r ->
         devSpin.setSelection(MODES.indexOfFirst { it.second == r }.coerceAtLeast(0))
     }
+    val codecSpin = spin(arrayOf("Codec: ADPCM 4-bit (compact)", "Codec: PCM 8-bit (best quality, 2× data)"))
+    val codecPrefs = getSharedPreferences(CompanionService.PREFS, android.content.Context.MODE_PRIVATE)
+    codecSpin.setSelection(if (codecPrefs.getBoolean("audio_pcm8", false)) 1 else 0)
+    codecSpin.onItemSelectedListener = object : AdapterView.OnItemSelectedListener {
+        override fun onItemSelected(p: AdapterView<*>?, v: View?, pos: Int, id: Long) {
+            codecPrefs.edit().putBoolean("audio_pcm8", pos == 1).apply()
+        }
+        override fun onNothingSelected(p: AdapterView<*>?) {}
+    }
+    addView(codecSpin)
+    addView(note("Codec applies to everything sent from the phone: songs, mic, walkie, phone audio and " +
+        "uploads. PCM 8-bit is the transmitter's real ceiling (WFM + PCM ≈ mono FM-radio quality); " +
+        "it needs 8/16/32 KB/s for NFM/Wide/WFM and halves how much fits on the pager."))
     val ctcssF = field("CTCSS Hz (opt.)", InputType.TYPE_CLASS_NUMBER or InputType.TYPE_NUMBER_FLAG_DECIMAL)
-    addView(hrow(chip("MHz"), mFreq wt 1f, pwrSpin wt 1.2f))
+    addView(hrow(chip("Override MHz"), mFreq wt 1f))
     addView(hrow(devSpin wt 1f, ctcssF wt 1f))
+    // Picking a mode applies it to the pager at once (Apply still sends everything).
+    var modeTouched = false
+    devSpin.setOnTouchListener { _, _ -> modeTouched = true; false }
+    devSpin.onItemSelectedListener = object : AdapterView.OnItemSelectedListener {
+        override fun onItemSelected(p: AdapterView<*>?, v: View?, pos: Int, id: Long) {
+            if (!modeTouched) return                 // programmatic sync from the pager
+            modeTouched = false
+            val (mode, rate) = MODES[pos]
+            getSharedPreferences(CompanionService.PREFS, android.content.Context.MODE_PRIVATE).edit().putInt("audio_rate", rate).apply()
+            send("AUDIO MODE $mode")
+            if (mode == "WFM") log("WFM is ~180 kHz wide: amateur licence or a dummy load only (reverts to NFM on reboot).")
+        }
+        override fun onNothingSelected(p: AdapterView<*>?) {}
+    }
     addView(hrow(btn("SRD check") { send("AUDIO STATUS") } wt 1f,
         btn("Override off") { send("AUDIO OVERRIDE OFF") } wt 1f))
     addView(hrow(primaryBtn("Apply") {
-        val f = mFreq.str(); if (f.isNotEmpty()) send("AUDIO FREQ $f")
-        send("AUDIO PWR ${arrayOf("LOW", "MID", "HIGH")[pwrSpin.selectedItemPosition]}")
+        val f = mFreq.str(); send(if (f.isNotEmpty()) "AUDIO FREQ $f" else "AUDIO FREQ GLOBAL")
         val (mode, rate) = MODES[devSpin.selectedItemPosition]
         getSharedPreferences(CompanionService.PREFS, android.content.Context.MODE_PRIVATE).edit().putInt("audio_rate", rate).apply()
         send("AUDIO MODE $mode")
@@ -145,8 +207,26 @@ internal fun MainActivity.buildMusicPanel() = panel {
         primaryBtn("Stream song…") { pickAudioForUpload = false; pickAudio.launch(arrayOf("audio/*")) } wt 1f,
         btn("Stop") { CompanionService.audio(this@buildMusicPanel, "stop") } wt 1f
     ))
+    addView(hrow(primaryBtn("Stream phone audio (any app)") { streamPhoneAudio() } wt 1f))
+    addView(note("Sends whatever the phone plays (Spotify, YouTube, games…; Android 10+). Android asks " +
+        "to allow recording/casting once per session; apps that block capture stay silent."))
 
     addView(divider())
+    addView(sectionLabel("Mic level"))
+    val MIC_GAINS = arrayOf(-1, 0, 6, 12, 18, 24)
+    val micSpin = spin(arrayOf("Mic: automatic (AGC)", "Mic: +0 dB", "Mic: +6 dB", "Mic: +12 dB", "Mic: +18 dB", "Mic: +24 dB"))
+    val micPrefs = getSharedPreferences(CompanionService.PREFS, android.content.Context.MODE_PRIVATE)
+    micSpin.setSelection(MIC_GAINS.indexOf(micPrefs.getInt("mic_gain", -1)).coerceAtLeast(0))
+    micSpin.onItemSelectedListener = object : AdapterView.OnItemSelectedListener {
+        override fun onItemSelected(p: AdapterView<*>?, v: View?, pos: Int, id: Long) {
+            micPrefs.edit().putInt("mic_gain", MIC_GAINS[pos]).apply()
+        }
+        override fun onNothingSelected(p: AdapterView<*>?) {}
+    }
+    addView(micSpin)
+    addView(note("Applies to mic streaming and walkie (next press). Automatic levels speech to " +
+        "~-6 dBFS with a limiter; pick a fixed boost if the AGC pumps background noise."))
+
     addView(sectionLabel("Walkie-talkie"))
     addView(note("Talk to any NFM handheld on the music frequency. Idle = listening " +
         "(phone speaker); hold the button to transmit your voice."))
@@ -238,6 +318,80 @@ internal fun MainActivity.buildMusicPanel() = panel {
             recList.postDelayed({ refreshRecordings() }, 600)
         } wt 1f
     ))
+    addView(hrow(
+        btn("Find carrier ±60k") {
+            // starts listening if needed; sweeps ±60 kHz and retunes to the strongest signal
+            if (!isListeningUi()) CompanionService.audio(this@buildMusicPanel, "rx")
+            postDelayed({ send("AUDIO SCAN") }, 700)
+        } wt 1f,
+        btn("Wide scan ±100k") {
+            if (!isListeningUi()) CompanionService.audio(this@buildMusicPanel, "rx")
+            postDelayed({ send("AUDIO SCAN 100") }, 700)
+        } wt 1f,
+        btn("Signal?") { send("AUDIO SQL") } wt 1f
+    ))
+    addView(note("Find carrier: key the other radio first. Signal? shows RSSI, floor and duty " +
+        "(50 % = centred). Autotune (off by default) re-measures the offset at the start of each transmission."))
+
+    val lp = getSharedPreferences(CompanionService.PREFS, android.content.Context.MODE_PRIVATE)
+    val SQL_VALUES = arrayOf("AUTO", "OFF", "-110", "-105", "-100", "-95", "-90", "-85", "-80", "-75", "-70", "-60")
+    val sqlSpin = spin(arrayOf("Squelch: auto (floor +10 dB)", "Squelch: off (hiss)", "Squelch: -110 dBm",
+        "Squelch: -105 dBm", "Squelch: -100 dBm", "Squelch: -95 dBm", "Squelch: -90 dBm", "Squelch: -85 dBm",
+        "Squelch: -80 dBm", "Squelch: -75 dBm", "Squelch: -70 dBm", "Squelch: -60 dBm"))
+    sqlSpin.setSelection(SQL_VALUES.indexOf(lp.getString("rx_sql", "AUTO")).coerceAtLeast(0))
+    var sqlTouched = false
+    sqlSpin.setOnTouchListener { _, _ -> sqlTouched = true; false }
+    sqlSpin.onItemSelectedListener = object : AdapterView.OnItemSelectedListener {
+        override fun onItemSelected(p: AdapterView<*>?, v: View?, pos: Int, id: Long) {
+            if (!sqlTouched) return
+            lp.edit().putString("rx_sql", SQL_VALUES[pos]).apply(); send("AUDIO SQL ${SQL_VALUES[pos]}")
+        }
+        override fun onNothingSelected(p: AdapterView<*>?) {}
+    }
+    addView(sqlSpin)
+
+    val atuneSpin = spin(arrayOf("Autotune: on (experimental)", "Autotune: off"))
+    atuneSpin.setSelection(if (lp.getBoolean("rx_autotune", false)) 0 else 1)
+    var atuneTouched = false
+    atuneSpin.setOnTouchListener { _, _ -> atuneTouched = true; false }
+    atuneSpin.onItemSelectedListener = object : AdapterView.OnItemSelectedListener {
+        override fun onItemSelected(p: AdapterView<*>?, v: View?, pos: Int, id: Long) {
+            if (!atuneTouched) return
+            lp.edit().putBoolean("rx_autotune", pos == 0).apply()
+            send(if (pos == 0) "AUDIO AUTOTUNE ON" else "AUDIO AUTOTUNE OFF")
+        }
+        override fun onNothingSelected(p: AdapterView<*>?) {}
+    }
+    addView(atuneSpin)
+
+    addView(sectionLabel("Pager buzzer as speaker (experimental)"))
+    val SPK = arrayOf("OFF", "RX", "TX", "ON")
+    val spkSpin = spin(arrayOf("Buzzer speaker: off", "Buzzer: plays what it hears (RX)",
+        "Buzzer: monitors what it sends (TX)", "Buzzer: RX + TX"))
+    spkSpin.setSelection(0)                    // pager boots with the speaker off
+    val volSpin = spin(arrayOf("Buzzer volume 1", "Buzzer volume 2", "Buzzer volume 3", "Buzzer volume 4"))
+    volSpin.setSelection((lp.getInt("spk_vol", 3) - 1).coerceIn(0, 3))
+    var spkTouched = false
+    val spkTouch = View.OnTouchListener { _, _ -> spkTouched = true; false }
+    spkSpin.setOnTouchListener(spkTouch); volSpin.setOnTouchListener(spkTouch)
+    val spkSel = object : AdapterView.OnItemSelectedListener {
+        override fun onItemSelected(p: AdapterView<*>?, v: View?, pos: Int, id: Long) {
+            if (!spkTouched) return
+            val m = SPK[spkSpin.selectedItemPosition]; val vol = volSpin.selectedItemPosition + 1
+            lp.edit().putInt("spk_vol", vol).apply()
+            send("AUDIO SPK $m $vol")
+        }
+        override fun onNothingSelected(p: AdapterView<*>?) {}
+    }
+    spkSpin.onItemSelectedListener = spkSel; volSpin.onItemSelectedListener = spkSel
+    addView(hrow(spkSpin wt 1f, volSpin wt 1f))
+    addView(hrow(
+        btn("Test locally (no RF)") { send("AUDIO LOCAL ON"); send("AUDIO TONE 1000") } wt 1f,
+        btn("Local off") { send("AUDIO STOP"); send("AUDIO LOCAL OFF") } wt 1f
+    ))
+    addView(note("The piezo is a poor speaker: loud near ~2.7 kHz, thin elsewhere, but voice is " +
+        "intelligible up close. Takes effect from the next Listen / stream. While LOCAL is on, " +
+        "tones, songs and streams play only on the buzzer, with the radio off."))
     post { refreshRecordings() }
 }
 
@@ -630,20 +784,20 @@ internal fun MainActivity.buildToolsPanel() = panel {
 
     addView(divider())
     addView(sectionLabel("Frequency Analyzer"))
-    val faCenterF = field("Center MHz", InputType.TYPE_CLASS_NUMBER or InputType.TYPE_NUMBER_FLAG_DECIMAL).apply { hint = "433.92" }
+    val faCenterF = field("Center MHz", InputType.TYPE_CLASS_NUMBER or InputType.TYPE_NUMBER_FLAG_DECIMAL).apply { hint = "blank = radio bar" }
     val faStepF   = field("Step kHz",   InputType.TYPE_CLASS_NUMBER).apply { hint = "50" }
     faCenterField = faCenterF; faStepField = faStepF
     addView(hrow(chip("Center"), faCenterF wt 2f, chip("Step kHz"), faStepF wt 1f))
     addView(hrow(
         primaryBtn("FA start") {
             var cmd = "RFFAN START"
-            val c = faCenterF.str(); val s = faStepF.str()
+            val c = faCenterF.str().ifEmpty { freqMhz() }; val s = faStepF.str()
             if (c.isNotEmpty()) cmd += " $c"; if (s.isNotEmpty()) cmd += " $s"
             faChart.clear(); send(cmd)
         } wt 1f,
         btn("FA+BLE") {
             var cmd = "RFFAN START"
-            val c = faCenterF.str(); val s = faStepF.str()
+            val c = faCenterF.str().ifEmpty { freqMhz() }; val s = faStepF.str()
             if (c.isNotEmpty()) cmd += " $c"; if (s.isNotEmpty()) cmd += " $s"
             faChart.clear(); send("$cmd BLE")
         } wt 1f,

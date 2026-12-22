@@ -21,6 +21,7 @@
     <!-- Music mode: stream the phone mic to the pager's NFM transmitter -->
     <uses-permission android:name="android.permission.RECORD_AUDIO" />
     <uses-permission android:name="android.permission.FOREGROUND_SERVICE_MICROPHONE" />
+    <uses-permission android:name="android.permission.FOREGROUND_SERVICE_MEDIA_PROJECTION" />
 
     <application
         android:allowBackup="true"
@@ -39,6 +40,6 @@
         <service
             android:name=".CompanionService"
             android:exported="false"
-            android:foregroundServiceType="connectedDevice|location|microphone" />
+            android:foregroundServiceType="connectedDevice|location|microphone|mediaProjection" />
     </application>
 </manifest>

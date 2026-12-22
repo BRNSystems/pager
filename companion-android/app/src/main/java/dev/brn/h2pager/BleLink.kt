@@ -47,7 +47,14 @@ class BleLink(
     private val audioOutUuid: UUID? = null,
     private val onAudio: (ByteArray) -> Unit = {},
 ) {
-    private val mainHandler = Handler(Looper.getMainLooper())
+    /** All GATT work runs on its own thread: on the UI thread, every log
+     *  line or list refresh delayed the next audio write, the queue backed
+     *  up and frames were dropped (audio speeding up / slowing down). */
+    private val ioThread = android.os.HandlerThread("ble-io", android.os.Process.THREAD_PRIORITY_URGENT_AUDIO).apply { start() }
+    private val mainHandler = Handler(ioThread.looper)
+    /** Audio frames waiting to be written; the streamer back-pressures on it. */
+    @Volatile var audioBacklog = 0
+        private set
 
     private var scanner: BluetoothLeScanner? = null
     private var gatt: BluetoothGatt? = null
@@ -119,7 +126,7 @@ class BleLink(
         val mgr = context.getSystemService(Context.BLUETOOTH_SERVICE) as BluetoothManager
         val adapter = mgr.adapter ?: run { onLog("No BT adapter"); return }
         if (!adapter.isEnabled) { onLog("BT is off"); return }
-        if (scanning) return
+        if (scanning || connecting) return
         scanning = true
         scanner = adapter.bluetoothLeScanner
         val filters = listOf(ScanFilter.Builder().setServiceUuid(ParcelUuid(serviceUuid)).build())
@@ -171,7 +178,72 @@ class BleLink(
     @SuppressLint("MissingPermission")
     @Suppress("NewApi")
     private fun connectTo(device: BluetoothDevice) {
-        gatt = device.connectGatt(context, false, gattCallback, BluetoothDevice.TRANSPORT_LE)
+        if (connecting || gatt != null) return
+        // Some stacks answer an immediate connect after stopScan with 133:
+        // give the controller a moment. 1M PHY for the connect itself (2M is
+        // negotiated later, when the link is up).
+        connecting = true
+        mainHandler.postDelayed({
+            if (stopped || gatt != null) { connecting = false; return@postDelayed }
+            lastDevice = device
+            linkUp = false
+            gatt = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O)
+                device.connectGatt(context, false, gattCallback, BluetoothDevice.TRANSPORT_LE, BluetoothDevice.PHY_LE_1M_MASK)
+            else device.connectGatt(context, false, gattCallback, BluetoothDevice.TRANSPORT_LE)
+            connecting = false
+            mainHandler.removeCallbacks(setupWatchdog)
+            mainHandler.postDelayed(setupWatchdog, 20000)
+        }, 350)
+    }
+
+    // ── connection robustness ──────────────────────────────────────────
+    private var connecting = false
+    private var linkUp = false
+    private var lastDevice: BluetoothDevice? = null
+    private var setupFails = 0
+    private var wasReady = false
+
+    /** Nothing usable after 20 s (stuck connectGatt, stuck pairing): start over. */
+    private val setupWatchdog: Runnable = object : Runnable { override fun run() {
+        val g = gatt ?: return
+        // The user may be typing the PIN: don't cut a pairing in progress.
+        val bonding = try { lastDevice?.bondState == BluetoothDevice.BOND_BONDING } catch (e: SecurityException) { false }
+        if (bonding) { mainHandler.postDelayed(this, 10000); return }
+        onLog("Connection is taking too long; starting over…")
+        if (linkUp) setupFails++
+        rxChar = null; txChar = null; audioInChar = null; audioOutChar = null
+        try { g.disconnect(); g.close() } catch (e: SecurityException) {}
+        gatt = null; onConnected(false)
+        maybeDropStaleBond()
+        mainHandler.postDelayed({ if (!stopped && gatt == null) startScan() }, 1500)
+    } }
+
+    /** Link fully usable: reset the failure bookkeeping. */
+    private fun ready() {
+        mainHandler.removeCallbacks(setupWatchdog)
+        setupFails = 0; fails133 = 0
+        // GATT callbacks run on a binder thread; listeners (GPS start, UI)
+        // need a Looper. A throw here used to abort the connection setup.
+        mainHandler.post {
+            onLog("Connected! Log tab shows raw output."); startBulkTick()
+            try { onConnected(true) } catch (e: Exception) { onLog("Connected, but a listener failed: ${e.message}") }
+        }
+    }
+
+    /** Twice the link came up but never got usable, and Android holds a bond:
+     *  the pager most likely lost its keys (reflash / NVS erase), so the
+     *  phone keeps retrying a dead key. Forget it so the next connect pairs
+     *  fresh (PIN on the pager's OLED / USB console). */
+    @SuppressLint("MissingPermission")
+    private fun maybeDropStaleBond() {
+        val dev = lastDevice ?: return
+        if (setupFails < 2) return
+        val bonded = try { dev.bondState == BluetoothDevice.BOND_BONDED } catch (e: SecurityException) { false }
+        if (!bonded) return
+        val ok = try { dev.javaClass.getMethod("removeBond").invoke(dev) as? Boolean ?: false } catch (e: Exception) { false }
+        setupFails = 0
+        onLog(if (ok) "Pager seems to have forgotten this phone (reflashed?): removed the old pairing, re-pairing next…"
+              else "Pairing looks stale: forget the pager in Android Bluetooth settings, then reconnect.")
     }
 
     private var discoveryStarted = false
@@ -210,6 +282,7 @@ class BleLink(
         override fun onConnectionStateChange(g: BluetoothGatt, status: Int, state: Int) {
             when (state) {
                 BluetoothProfile.STATE_CONNECTED    -> {
+                    linkUp = true
                     onLog("Link up, discovering services…")
                     // Some phones never answer the MTU request; discover anyway after 2 s.
                     discoveryStarted = false
@@ -222,10 +295,17 @@ class BleLink(
                     onLog("Disconnected (status $status). Will retry…")
                     rxChar = null; txChar = null; audioInChar = null; audioOutChar = null
                     audioQueue.clear(); audioInFlight = false
-                    g.close(); if (g === gatt) gatt = null; onConnected(false)
+                    g.close(); if (g === gatt) gatt = null
+                    mainHandler.post { try { onConnected(false) } catch (e: Exception) {} }
                     // Status 133 usually means Android's Bluetooth stack is still busy tearing
                     // down the previous attempt; reconnecting at once just produces another 133.
                     // Back off a little longer each time it repeats.
+                    mainHandler.removeCallbacks(setupWatchdog)
+                    if (linkUp && !wasReady) setupFails++
+                    linkUp = false
+                    if (wasReady) setupFails = 0
+                    wasReady = false
+                    maybeDropStaleBond()
                     if (status == 133) fails133++ else if (status == 0) fails133 = 0
                     val wait = if (status == 133) minOf(1500L + fails133 * 1500L, 9000L) else 1500L
                     if (fails133 >= 3) onLog("Repeated 133: toggle the phone's Bluetooth off/on if this continues.")
@@ -264,7 +344,7 @@ class BleLink(
                 onLog("Pager has no audio channel: firmware without AUDIO_ENABLE, or cache still stale (toggle Bluetooth).")
             cccdTries = 0
             enableNotifications(g)
-            if (txChar?.getDescriptor(cccdUuid) == null) { onLog("Connected! Log tab shows raw output."); onConnected(true) }
+            if (txChar?.getDescriptor(cccdUuid) == null) { wasReady = true; ready() }
         }
 
         // Android allows one GATT operation at a time: only start sending commands
@@ -273,13 +353,13 @@ class BleLink(
             if (d.uuid != cccdUuid) return
             if (d.characteristic.uuid == audioOutUuid) {
                 // Second CCCD (audio-out) done, whatever the result: now the link is usable.
-                onLog("Connected! Log tab shows raw output."); onConnected(true)
+                wasReady = true; ready()
                 return
             }
             if (status == BluetoothGatt.GATT_SUCCESS) {
                 val ao = audioOutChar
                 if (ao != null && ao.getDescriptor(cccdUuid) != null) { enableNotifications(g, ao); return }
-                onLog("Connected! Log tab shows raw output."); onConnected(true)
+                wasReady = true; ready()
             } else if (cccdTries < 6) {
                 // Typically "insufficient authentication": the link is still pairing /
                 // encrypting. Retrying lets it finish instead of showing a connection
@@ -298,6 +378,7 @@ class BleLink(
         @Deprecated("Deprecated in Java")
         override fun onCharacteristicChanged(g: BluetoothGatt, c: BluetoothGattCharacteristic) {
             val v = c.value ?: return
+            bulkBytes += v.size
             if (c.uuid == audioOutUuid) onAudio(v.copyOf()) else onNotification(v)
         }
 
@@ -348,23 +429,55 @@ class BleLink(
 
     /** Queue one ADPCM frame (write-without-response). Commands always go
      *  first; if audio backs up, the oldest frames are dropped, not delayed. */
-    fun sendAudio(frame: ByteArray, lossy: Boolean = true) = mainHandler.post {
-        if (audioInChar == null || gatt == null) return@post
-        if (lossy) while (audioQueue.size >= 12) audioQueue.removeFirst()
-        audioQueue.addLast(frame)
-        pumpWriteQueue()
+    fun sendAudio(frame: ByteArray, lossy: Boolean = true) {
+        audioBacklog++
+        mainHandler.post {
+            if (audioInChar == null || gatt == null) { audioBacklog = audioQueue.size; return@post }
+            // Safety valve only: the streamer waits while the backlog is high.
+            if (lossy) while (audioQueue.size >= 64) audioQueue.removeFirst()
+            audioQueue.addLast(frame)
+            audioBacklog = audioQueue.size
+            pumpWriteQueue()
+        }
     }
 
+    // ── fast link: explicit (audio/upload) or automatic on bulk traffic ──
+    private var highExplicit = false
+    private var highAuto = false
+    @Volatile private var bulkBytes = 0
+    private var bulkLast = 0L
+    private val bulkTick = object : Runnable {
+        override fun run() {
+            val n = bulkBytes; bulkBytes = 0
+            val now = System.currentTimeMillis()
+            if (n >= 1500) {                       // ≥ 3 KB/s: file lists, logs, captures, uploads
+                bulkLast = now
+                if (!highAuto) { highAuto = true; applyPriority() }
+            } else if (highAuto && now - bulkLast > 3000) {
+                highAuto = false; applyPriority()
+            }
+            if (gatt != null) mainHandler.postDelayed(this, 500)
+        }
+    }
+    private fun startBulkTick() { mainHandler.removeCallbacks(bulkTick); mainHandler.postDelayed(bulkTick, 500) }
+
     @SuppressLint("MissingPermission")
-    fun setHighPriority(on: Boolean) {
+    private fun applyPriority() {
         gatt?.requestConnectionPriority(
-            if (on) BluetoothGatt.CONNECTION_PRIORITY_HIGH else BluetoothGatt.CONNECTION_PRIORITY_BALANCED)
+            if (highExplicit || highAuto) BluetoothGatt.CONNECTION_PRIORITY_HIGH else BluetoothGatt.CONNECTION_PRIORITY_BALANCED)
+    }
+
+    fun setHighPriority(on: Boolean) {
+        highExplicit = on
+        applyPriority()
     }
 
     @SuppressLint("MissingPermission")
     private fun pumpAudio(g: BluetoothGatt) {
         val ch = audioInChar ?: return
         val frame = audioQueue.removeFirstOrNull() ?: return
+        audioBacklog = audioQueue.size
+        bulkBytes += frame.size
         writeInFlight = true; audioInFlight = true
         val ok = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU)
             g.writeCharacteristic(ch, frame, BluetoothGattCharacteristic.WRITE_TYPE_NO_RESPONSE) ==
@@ -410,7 +523,9 @@ class BleLink(
         stopped = true
         mainHandler.removeCallbacksAndMessages(null)
         stopScan()
+        mainHandler.removeCallbacks(setupWatchdog)
         if (hasConnectPermission()) { gatt?.disconnect(); gatt?.close() }
         gatt = null
+        ioThread.quitSafely()
     }
 }

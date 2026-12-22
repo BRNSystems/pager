@@ -79,6 +79,28 @@ void pager_buzzer_chirp(void)
     s_chirp_step = 1;
 }
 
+void pager_buzzer_release(void)
+{
+    if (!s_inited) return;
+    pager_buzzer_stop();
+    ledc_stop(BUZZER_LEDC_MODE, BUZZER_LEDC_CHANNEL, 0);
+    s_inited = false;
+}
+
+void pager_buzzer_reclaim(void)
+{
+    if (s_inited) return;
+    ledc_channel_config_t ccfg = {
+        .gpio_num   = PIN_BUZZER,
+        .speed_mode = BUZZER_LEDC_MODE,
+        .channel    = BUZZER_LEDC_CHANNEL,
+        .timer_sel  = BUZZER_LEDC_TIMER,
+        .duty       = 0,
+        .hpoint     = 0,
+    };
+    if (ledc_channel_config(&ccfg) == ESP_OK) s_inited = true;
+}
+
 void pager_buzzer_stop(void)
 {
     if (!s_inited)

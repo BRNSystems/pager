@@ -488,7 +488,7 @@
 #define AUDIO_ENABLE             1
 #endif
 #ifndef AUDIO_DEFAULT_FREQ_HZ
-#define AUDIO_DEFAULT_FREQ_HZ    434500000UL /* LPD ch58: SRD 434.04-434.79, voice OK at <=10 mW */
+#define AUDIO_DEFAULT_FREQ_HZ    0UL  /* 0 = follow the global FREQ; else a fixed music/walkie frequency (e.g. 434500000 = LPD ch58, SRD voice) */
 #endif
 #ifndef AUDIO_DEFAULT_DEV_HZ
 #define AUDIO_DEFAULT_DEV_HZ     2500U      /* 12.5 kHz NFM; 5000 = wide (25 kHz) */

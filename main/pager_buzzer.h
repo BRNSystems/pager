@@ -27,6 +27,10 @@ void pager_buzzer_beep(uint32_t freq_hz, uint32_t ms);
 void pager_buzzer_chirp(void);
 
 void pager_buzzer_stop(void);
+/* Hand the pin to another peripheral (audio speaker mode) and take it back.
+ * Beeps are ignored while released. */
+void pager_buzzer_release(void);
+void pager_buzzer_reclaim(void);
 
 /* Call every main-loop tick; stops an expired tone / advances a chirp. */
 void pager_buzzer_tick(void);

@@ -86,6 +86,17 @@ static void heap_checkpoint(const char *where)
 #define RFCAT_NVS_KEY "rfcat_en"
 static void setting_save_u32(const char *key, uint32_t value);
 static void setting_save_u8(const char *key, uint8_t value);
+#define TXPOWER_NVS_KEY "tx_pwr"
+/* Global TX power: set + remember (every transmit path reads it). */
+static void txpower_apply(pager_txpower_t p)
+{
+    pager_txpower_set(p);
+    setting_save_u8(TXPOWER_NVS_KEY, (uint8_t)p);
+}
+static void txpower_step(void)
+{
+    txpower_apply((pager_txpower_t)((pager_txpower_get() + 1U) % PAGER_TXPWR_COUNT));
+}
 
 /* ---------------------------- SPI devices ---------------------------- */
 
@@ -507,7 +518,7 @@ static uint32_t rtc_now(void)
     return (tv.tv_sec >= 1577836800L) ? (uint32_t)tv.tv_sec : 0U;
 }
 
-#define MENU_ITEM_COUNT 12U
+#define MENU_ITEM_COUNT 13U
 
 #define HISTORY_STORAGE_VERSION 2U        /* bumped: struct grew + moved to SPIFFS */
 #define HISTORY_NVS_NAMESPACE "pager"
@@ -597,6 +608,9 @@ static void history_storage_save(void)
     fclose(f);
 }
 
+#if AUDIO_ENABLE
+static pager_audio_cfg_t audio_cfg;          /* defined (initialised) below */
+#endif
 static void history_storage_init(void)
 {
     esp_err_t err = nvs_flash_init();
@@ -609,6 +623,26 @@ static void history_storage_init(void)
     ESP_ERROR_CHECK(nvs_open(HISTORY_NVS_NAMESPACE, NVS_READWRITE,
                              &history_nvs));
     history_nvs_ready = true;
+
+    uint8_t saved_pwr;
+    if (nvs_get_u8(history_nvs, TXPOWER_NVS_KEY, &saved_pwr) == ESP_OK && saved_pwr < PAGER_TXPWR_COUNT)
+        pager_txpower_set((pager_txpower_t)saved_pwr);
+#if AUDIO_ENABLE
+    /* Listen settings: squelch (stored +200), speaker mode|vol<<4, autotune */
+    uint8_t a8;
+    if (nvs_get_u8(history_nvs, "aud_sql", &a8) == ESP_OK) pager_audio_rx_squelch((int)a8 - 200);
+    /* Buzzer speaker always boots OFF (it must not get in the way); only
+     * its volume is remembered. */
+    if (nvs_get_u8(history_nvs, "aud_spk", &a8) == ESP_OK) pager_audio_speaker(PAGER_SPK_OFF, a8 >> 4);
+    if (nvs_get_u8(history_nvs, "aud_atune", &a8) == ESP_OK) pager_audio_rx_autotune(a8 != 0);
+    /* Audio mode survives reboots (a silent revert to NFM made the phone's
+     * 16/32 kHz audio play at half speed). */
+    if (nvs_get_u8(history_nvs, "aud_mode", &a8) == ESP_OK && a8 < PAGER_AUDIO_MODE_COUNT &&
+        a8 != PAGER_AUDIO_MODE_WFM) {                       /* WFM (~180 kHz) never sticks */
+        audio_cfg.mode = (pager_audio_mode_t)a8;
+        audio_cfg.deviation_hz = pager_audio_mode_default_dev(audio_cfg.mode);
+    }
+#endif
 
     uint8_t saved_ric_index;
     if (nvs_get_u8(history_nvs, OWN_RIC_NVS_KEY, &saved_ric_index) == ESP_OK &&
@@ -792,7 +826,7 @@ enum {
 /* Main-menu rows, most-used first (the old order buried RF tools, the
  * modulation mode and the frequency behind settings). */
 enum {
-    MENU_LIVE, MENU_RF, MENU_MODE, MENU_FREQ, MENU_AUDIO, MENU_TX,
+    MENU_LIVE, MENU_RF, MENU_MODE, MENU_FREQ, MENU_POWER, MENU_AUDIO, MENU_TX,
     MENU_HISTORY, MENU_FILTER, MENU_MYRIC, MENU_SLEEP, MENU_BLE, MENU_BACK
 };
 
@@ -811,12 +845,15 @@ static unsigned audio_item;        /* cursor on the MUSIC screen */
 static pager_audio_cfg_t audio_cfg = {
     .freq_hz = AUDIO_DEFAULT_FREQ_HZ,
     .deviation_hz = AUDIO_DEFAULT_DEV_HZ,
-    .power = PAGER_AUDIO_PWR_LOW,
     .ctcss_dhz = 0,
     .max_s = AUDIO_MAX_S,
     .mode = PAGER_AUDIO_MODE_NFM,
 };
 static bool audio_ensure_tx(bool voice);
+/* Music/walkie frequency: 0 = follow the global radio frequency (FREQ /
+ * the phone's radio bar), else "AUDIO FREQ <MHz>" override. */
+static uint32_t audio_freq_override = AUDIO_DEFAULT_FREQ_HZ;
+static uint32_t audio_freq(void);
 static void audio_stop_all(void);
 static bool audio_start_rx(uint32_t freq_hz);
 static bool audio_play(const char *what);
@@ -992,6 +1029,8 @@ static void ui_draw_menu(void)
         snprintf(ble_adv_item, sizeof(ble_adv_item), "BLE %s", pager_ble_name());
         ble_item = ble_adv_item;
     }
+    char power_item[24];
+    snprintf(power_item, sizeof(power_item), "TX POWER %s", pager_txpower_name(pager_txpower_get()));
     char mode_item[24];
     snprintf(mode_item, sizeof(mode_item), "MODE: %s",
              cc1101_preset_count() ? cc1101_preset_name(rf_preset_index) : "-");
@@ -1000,6 +1039,7 @@ static void ui_draw_menu(void)
         [MENU_RF] = "RF TOOLS",
         [MENU_MODE] = mode_item,
         [MENU_FREQ] = frequency_item,
+        [MENU_POWER] = power_item,
         [MENU_AUDIO] = AUDIO_ENABLE ? "MUSIC (NFM TX)" : "MUSIC: NOT BUILT",
         [MENU_TX] = "PAGE TX PRESETS",
         [MENU_HISTORY] = "MESSAGE HISTORY",
@@ -1040,8 +1080,8 @@ static void ui_draw_audio(void)
 {
     char line[28];
     snprintf(line, sizeof(line), "MUSIC %lu.%03lu NFM",
-             (unsigned long)(audio_cfg.freq_hz / 1000000UL),
-             (unsigned long)((audio_cfg.freq_hz / 1000UL) % 1000UL));
+             (unsigned long)(audio_freq() / 1000000UL),
+             (unsigned long)((audio_freq() / 1000UL) % 1000UL));
     oled_text(0, 0, line);
     unsigned tunes = pager_audio_tune_count();
     if (audio_item < tunes) {
@@ -1052,7 +1092,7 @@ static void ui_draw_audio(void)
         case AUDIO_ROW_STREAM: strlcpy(line, "STREAM FROM PHONE", sizeof(line)); break;
         case AUDIO_ROW_RX:     strlcpy(line, "RX AUDIO TO PHONE", sizeof(line)); break;
         case AUDIO_ROW_POWER:
-            snprintf(line, sizeof(line), "POWER: %s", pager_audio_power_name(audio_cfg.power));
+            snprintf(line, sizeof(line), "TX POWER: %s", pager_txpower_name(pager_txpower_get()));
             break;
         case AUDIO_ROW_MODE:
             snprintf(line, sizeof(line), "MODE: %s %luK", pager_audio_mode_name(audio_cfg.mode),
@@ -1096,13 +1136,14 @@ static void audio_execute(void)
         if (audio_ensure_tx(false)) pager_audio_stream_begin();
         break;
     case AUDIO_ROW_RX:
-        audio_start_rx(audio_cfg.freq_hz);
+        audio_start_rx(audio_freq());
         break;
     case AUDIO_ROW_POWER:
-        audio_cfg.power = (pager_audio_power_t)((audio_cfg.power + 1U) % PAGER_AUDIO_PWR_COUNT);
+        txpower_step();
         break;
     case AUDIO_ROW_MODE:
         audio_cfg.mode = (pager_audio_mode_t)((audio_cfg.mode + 1U) % PAGER_AUDIO_MODE_COUNT);
+        if (audio_cfg.mode != PAGER_AUDIO_MODE_WFM) setting_save_u8("aud_mode", (uint8_t)audio_cfg.mode);
         audio_cfg.deviation_hz = pager_audio_mode_default_dev(audio_cfg.mode);
         break;
     default:
@@ -1440,6 +1481,9 @@ static void ui_long_press(void)
     case MENU_FREQ:
         tune_candidate_hz = radio_frequency_hz;
         ui_screen = UI_TUNE;
+        break;
+    case MENU_POWER:                      /* global: every transmitter uses it */
+        txpower_step();
         break;
     case MENU_MYRIC:
         ui_select_next_my_ric();
@@ -2432,19 +2476,27 @@ static const char *audio_reg_problem(uint32_t f, pager_audio_power_t pwr, bool v
                                                       : "OUTSIDE SRD BANDS (HAM ONLY)";
     if (!voice)
         return "MUSIC/TONES BANNED ON SRD";
-    if (b433 && f < 434040000UL && pwr > PAGER_AUDIO_PWR_MID)
-        return "VOICE <434.04 MAX 1MW (MID)";
+    int dbm = pager_txpower_dbm(pwr);
+    if (b433 && f < 434040000UL && dbm > 0)
+        return "VOICE <434.04 MAX 1MW (0DBM)";
     if (b433 && f >= 434040000UL && occ > 25000U)
         return "CHANNEL >25KHZ (LOWER DEV/MODE)";
-    if (b869v && pwr > PAGER_AUDIO_PWR_MID)
-        return "869.7-870 MAX 5MW (MID)";
+    if (b869v && dbm > 7)
+        return "869.7-870 MAX 5MW (+7DBM)";
     return NULL;
+}
+
+static uint32_t audio_freq(void)
+{
+    return audio_freq_override ? audio_freq_override : radio_frequency_hz;
 }
 
 /* Key up the NFM transmitter if it isn't already (pauses POCSAG RX). */
 static bool audio_ensure_tx(bool voice)
 {
-    const char *reg = audio_reg_problem(audio_cfg.freq_hz, audio_cfg.power, voice);
+    if (!pager_audio_active()) audio_cfg.freq_hz = audio_freq();
+    const char *reg = pager_audio_local_get() ? NULL      /* buzzer only: no RF */
+                      : audio_reg_problem(audio_cfg.freq_hz, pager_txpower_get(), voice);
     if (reg && !audio_override) {
         snprintf(audio_err, sizeof(audio_err), "REG %s", reg);
         return false;
@@ -3845,6 +3897,7 @@ static void ble_handle_command(char *line)
                        "FREQ <MHz> | MYRIC <ric> | FILTER ALL|MY | CLEAR\n"
                        "SLEEP ON|OFF\n"
                        "NAME [text|DEFAULT] | PIN [123456|RANDOM]\n"
+                       "TXPOWER [-30|-20|-15|-10|0|5|7|10] (dBm, every transmitter)\n"
                        "RFPRESET [name]\n"
                        "RFFAN START|STOP|STATUS [center_MHz] [step_kHz] [BLE]\n"
 #if RF_RAW_ENABLE && BLE_ALLOW_RF_RAW
@@ -5610,22 +5663,26 @@ static void ble_handle_command(char *line)
             }
             return;
         }
+        if (!pager_audio_active()) audio_cfg.freq_hz = audio_freq();
         if (!strcmp(sub, "STATUS")) {
             pager_ble_printf("HEAP free=%u largest=%u min=%u\n", (unsigned)esp_get_free_heap_size(),
                              (unsigned)heap_caps_get_largest_free_block(MALLOC_CAP_8BIT),
                              (unsigned)esp_get_minimum_free_heap_size());
             {
-                const char *rv = audio_reg_problem(audio_cfg.freq_hz, audio_cfg.power, true);
-                const char *rm = audio_reg_problem(audio_cfg.freq_hz, audio_cfg.power, false);
+                const char *rv = audio_reg_problem(audio_cfg.freq_hz, pager_txpower_get(), true);
+                const char *rm = audio_reg_problem(audio_cfg.freq_hz, pager_txpower_get(), false);
                 pager_ble_printf("AUDIO SRD VOICE=%s MUSIC=%s OVERRIDE=%s\n", rv ? rv : "OK",
                                  rm ? rm : "OK", audio_override ? "ON" : "OFF");
             }
-            pager_ble_printf("AUDIO MODE=%s RATE=%lu LINK %s\n", pager_audio_mode_name(audio_cfg.mode),
-                             (unsigned long)pager_audio_mode_rate(audio_cfg.mode), pager_ble_link_info());
+            pager_audio_isr_hz();
+            vTaskDelay(pdMS_TO_TICKS(250));
+            pager_ble_printf("AUDIO MODE=%s RATE=%lu ISR=%lu LINK %s\n", pager_audio_mode_name(audio_cfg.mode),
+                             (unsigned long)pager_audio_mode_rate(audio_cfg.mode),
+                             (unsigned long)pager_audio_isr_hz(), pager_ble_link_info());
             pager_ble_printf("AUDIO %s %s FREQ=%lu DEV=%lu PWR=%s CTCSS=%lu.%lu\n",
                              pager_audio_active() ? "ON" : "OFF", pager_audio_status(),
                              (unsigned long)audio_cfg.freq_hz, (unsigned long)audio_cfg.deviation_hz,
-                             pager_audio_power_name(audio_cfg.power),
+                             pager_txpower_name(pager_txpower_get()),
                              (unsigned long)(audio_cfg.ctcss_dhz / 10U), (unsigned long)(audio_cfg.ctcss_dhz % 10U));
         } else if (!strcmp(sub, "STOP")) {
             audio_stop_all();
@@ -5671,27 +5728,127 @@ static void ble_handle_command(char *line)
             else if (!strncmp(audio_err, "REG ", 4)) AUDIO_TX_FAIL(pc);
             else pager_ble_printf("ERR AUDIO PLAY %s\n", audio_err[0] ? audio_err : "UNKNOWN TUNE OR BAD FILE");
         } else if (!strcmp(sub, "STREAM")) {
-            /* "AUDIO STREAM VOICE" = mic / walkie; plain STREAM = a song. */
-            bool voice = val && !strcasecmp(val, "VOICE");
-            if (!audio_ensure_tx(voice)) { AUDIO_TX_FAIL(voice ? "STREAM VOICE" : "STREAM"); return; }
+            /* AUDIO STREAM [VOICE] [PCM8]: VOICE = mic/walkie (else music),
+             * PCM8 = raw 8-bit frames instead of IMA-ADPCM. */
+            bool voice = val && strcasestr(val, "VOICE");
+            bool pcm8 = val && strcasestr(val, "PCM8");
+            char sc[32];
+            snprintf(sc, sizeof(sc), "STREAM%s%s", voice ? " VOICE" : "", pcm8 ? " PCM8" : "");
+            if (!audio_ensure_tx(voice)) { AUDIO_TX_FAIL(sc); return; }
+            pager_audio_stream_format(pcm8);
             pager_audio_stream_begin();
             pager_ble_set_fast(true);
-            pager_ble_printf("OK AUDIO STREAM IMA4 %lu\n", (unsigned long)pager_audio_rate());
+            /* BUF: pager jitter buffer in ms, so the phone paces to it (WFM
+             * at 32 kHz only has 256-512 ms; overfilling drops frames). */
+            pager_ble_printf("OK AUDIO STREAM %s %lu BUF %lu\n", pcm8 ? "PCM8" : "IMA4",
+                             (unsigned long)pager_audio_rate(), (unsigned long)pager_audio_stream_buf_ms());
         } else if (!strcmp(sub, "RX")) {
             float mhz = 0.0f;
             uint32_t hz = val && *val && sscanf(val, "%f", &mhz) == 1 && mhz > 280.0f
-                ? (uint32_t)(mhz * 1000000.0f + 0.5f) : audio_cfg.freq_hz;
+                ? (uint32_t)(mhz * 1000000.0f + 0.5f) : audio_freq();
             if (audio_start_rx(hz))
-                pager_ble_printf("OK AUDIO RX %lu BITS %u\n", (unsigned long)hz, PAGER_AUDIO_RX_RATE);
+                pager_ble_printf("OK AUDIO RX %lu PCM8 %u OS %lu DR %lu\n", (unsigned long)hz, PAGER_AUDIO_RX_RATE,
+                                 (unsigned long)pager_audio_rx_oversample_get(),
+                                 (unsigned long)pager_audio_rx_drate_get());
             else
                 pager_ble_printf("ERR AUDIO %s\n", audio_err);
+        } else if (!strcmp(sub, "SQL")) {
+            /* AUDIO SQL [<dBm>|OFF]: RX squelch threshold */
+            int d;
+            if (val && !strcasecmp(val, "OFF")) pager_audio_rx_squelch(PAGER_AUDIO_SQL_OFF);
+            else if (val && !strcasecmp(val, "AUTO")) pager_audio_rx_squelch(PAGER_AUDIO_SQL_AUTO);
+            else if (val && sscanf(val, "%d", &d) == 1 && d >= -130 && d <= -20) pager_audio_rx_squelch(d);
+            else if (val && *val) { pager_ble_send("ERR AUDIO SQL AUTO|OFF|<-130..-20 dBm>\n"); return; }
+            if (val && *val) setting_save_u8("aud_sql", (uint8_t)(pager_audio_rx_squelch_get() + 200));
+            int r, o; bool op;
+            pager_audio_rx_signal(&r, &o, &op);
+            int q = pager_audio_rx_squelch_get();
+            char qs[24];
+            if (q <= PAGER_AUDIO_SQL_OFF) strlcpy(qs, "OFF", sizeof(qs));
+            else if (q == PAGER_AUDIO_SQL_AUTO) snprintf(qs, sizeof(qs), "AUTO(%d)", pager_audio_rx_floor() + 10);
+            else snprintf(qs, sizeof(qs), "%d", q);
+            if (pager_audio_rx_afc_get())
+                pager_ble_printf("OK AUDIO SQL %s RSSI %d FLOOR %d %s DUTY %d%% AFC ON OFS %+d HZ\n", qs, r,
+                                 pager_audio_rx_floor(), op ? "OPEN" : "CLOSED", pager_audio_rx_duty(), o);
+            else
+                pager_ble_printf("OK AUDIO SQL %s RSSI %d FLOOR %d %s DUTY %d%% AFC OFF\n", qs, r,
+                                 pager_audio_rx_floor(), op ? "OPEN" : "CLOSED", pager_audio_rx_duty());
+        } else if (!strcmp(sub, "RXOS") || !strcmp(sub, "RXDR")) {
+            /* AUDIO RXOS <kHz> (slicer oversampling) / AUDIO RXDR <baud>: experiments */
+            unsigned long v2 = 0;
+            if (val && sscanf(val, "%lu", &v2) == 1) {
+                if (!strcmp(sub, "RXOS")) pager_audio_rx_oversample(v2 < 1000UL ? v2 * 1000UL : v2);
+                else pager_audio_rx_drate(v2);
+            }
+            pager_ble_printf("OK AUDIO RXOS %lu RXDR %lu (next AUDIO RX)\n",
+                             (unsigned long)pager_audio_rx_oversample_get(), (unsigned long)pager_audio_rx_drate_get());
+        } else if (!strcmp(sub, "AUTOTUNE")) {
+            if (val && !strcasecmp(val, "ON")) pager_audio_rx_autotune(true);
+            else if (val && !strcasecmp(val, "OFF")) pager_audio_rx_autotune(false);
+            if (val && *val) setting_save_u8("aud_atune", pager_audio_rx_autotune_get() ? 1U : 0U);
+            pager_ble_printf("OK AUDIO AUTOTUNE %s TRIM %+d HZ\n", pager_audio_rx_autotune_get() ? "ON" : "OFF",
+                             pager_audio_rx_trim_hz());
+        } else if (!strcmp(sub, "SCAN")) {
+            /* AUDIO SCAN [span kHz]: find the carrier near the music freq */
+            unsigned span_k = 60;
+            if (val && *val && (sscanf(val, "%u", &span_k) != 1 || span_k < 2 || span_k > 100)) {
+                pager_ble_send("ERR AUDIO SCAN [60-100 kHz]\n"); return;
+            }
+            if (!pager_audio_rx_active() && !audio_start_rx(audio_freq())) {
+                pager_ble_printf("ERR AUDIO %s\n", audio_err); return;
+            }
+            if (!pager_audio_rx_active()) { pager_ble_send("ERR AUDIO SCAN NEEDS RX\n"); return; }
+            vTaskDelay(pdMS_TO_TICKS(300));      /* let the floor tracker see the channel */
+            pager_audio_service();
+            uint32_t pk = 0; int db = 0;
+            esp_err_t se = pager_audio_rx_scan(span_k * 1000U, 2000U, &pk, &db);
+            if (se == ESP_OK)
+                pager_ble_printf("OK AUDIO SCAN FOUND %lu HZ %d DBM (NOISE %d, COARSE %lu FINE %+d), LISTENING THERE\n",
+                                 (unsigned long)pk, db, pager_audio_rx_scan_median(),
+                                 (unsigned long)pager_audio_rx_scan_coarse(), pager_audio_rx_scan_fine());
+            else
+                pager_ble_printf("OK AUDIO SCAN NOTHING (BEST %lu HZ %d DBM, NOISE %d) -- KEY THE TX AND RETRY\n",
+                                 (unsigned long)pk, db, pager_audio_rx_scan_median());
+        } else if (!strcmp(sub, "LOCAL")) {
+            if (val && !strcasecmp(val, "ON")) pager_audio_local(true);
+            else if (val && !strcasecmp(val, "OFF")) pager_audio_local(false);
+            pager_ble_printf("OK AUDIO LOCAL %s%s\n", pager_audio_local_get() ? "ON" : "OFF",
+                             pager_audio_local_get() ? " (BUZZER ONLY, NO RF, from next start)" : "");
+        } else if (!strcmp(sub, "SPK")) {
+            /* AUDIO SPK [OFF|RX|TX|ON] [1-4]: EXPERIMENTAL buzzer speaker */
+            char w[8] = ""; int vol = 0;
+            if (val) sscanf(val, "%7s %d", w, &vol);
+            if (val && sscanf(val, "%d", &vol) == 1) w[0] = 0;       /* "AUDIO SPK 3" = volume only */
+            pager_spk_t m = pager_audio_speaker_mode();
+            if (!strcasecmp(w, "OFF")) m = PAGER_SPK_OFF;
+            else if (!strcasecmp(w, "RX")) m = PAGER_SPK_RX;
+            else if (!strcasecmp(w, "TX")) m = PAGER_SPK_TX;
+            else if (!strcasecmp(w, "ON") || !strcasecmp(w, "BOTH")) m = PAGER_SPK_BOTH;
+            else if (w[0]) { pager_ble_send("ERR AUDIO SPK OFF|RX|TX|ON [1-4]\n"); return; }
+            pager_audio_speaker(m, vol);
+            setting_save_u8("aud_spk", (uint8_t)((unsigned)pager_audio_speaker_mode() |
+                                                 ((unsigned)pager_audio_speaker_volume() << 4)));
+            static const char *const k_spk[] = { "OFF", "RX", "TX", "ON" };
+            pager_ble_printf("OK AUDIO SPK %s VOL %d (EXPERIMENTAL, from next start, OFF after reboot)\n",
+                             k_spk[pager_audio_speaker_mode()], pager_audio_speaker_volume());
+        } else if (!strcmp(sub, "AFC")) {
+            if (val && !strcasecmp(val, "ON")) pager_audio_rx_afc(true);
+            else if (val && !strcasecmp(val, "OFF")) pager_audio_rx_afc(false);
+            pager_ble_printf("OK AUDIO AFC %s (applies at next AUDIO RX)\n", pager_audio_rx_afc_get() ? "ON" : "OFF");
         } else if (!strcmp(sub, "FREQ")) {
             float mhz = 0.0f;
-            if (!val || sscanf(val, "%f", &mhz) != 1 || mhz < 280.0f || mhz > 960.0f) {
-                pager_ble_send("ERR USAGE: AUDIO FREQ <MHz>\n"); return;
+            if (val && !strcasecmp(val, "GLOBAL")) {
+                audio_freq_override = 0;
+                pager_ble_printf("OK AUDIO FREQ GLOBAL %lu (follows FREQ)\n", (unsigned long)audio_freq());
+                return;
             }
-            audio_cfg.freq_hz = (uint32_t)(mhz * 1000000.0f + 0.5f);
-            pager_ble_printf("OK AUDIO FREQ %lu (applies on next start)\n", (unsigned long)audio_cfg.freq_hz);
+            if (!val || sscanf(val, "%f", &mhz) != 1 || mhz < 280.0f || mhz > 960.0f) {
+                pager_ble_printf("AUDIO FREQ %lu %s (AUDIO FREQ <MHz>|GLOBAL)\n", (unsigned long)audio_freq(),
+                                 audio_freq_override ? "OVERRIDE" : "GLOBAL");
+                return;
+            }
+            audio_freq_override = (uint32_t)(mhz * 1000000.0f + 0.5f);
+            pager_ble_printf("OK AUDIO FREQ %lu OVERRIDE (AUDIO FREQ GLOBAL = follow FREQ)\n", (unsigned long)audio_freq_override);
         } else if (!strcmp(sub, "MODE")) {
             unsigned m = PAGER_AUDIO_MODE_COUNT;
             for (unsigned i = 0; val && i < PAGER_AUDIO_MODE_COUNT; i++)
@@ -5702,6 +5859,7 @@ static void ble_handle_command(char *line)
                 return;
             }
             audio_cfg.mode = (pager_audio_mode_t)m;
+            if (m != PAGER_AUDIO_MODE_WFM) setting_save_u8("aud_mode", (uint8_t)m);   /* WFM: until reboot */
             audio_cfg.deviation_hz = pager_audio_mode_default_dev(audio_cfg.mode);
             pager_ble_printf("OK AUDIO MODE %s %lu DEV %lu (applies on next start)\n", pager_audio_mode_name(audio_cfg.mode),
                              (unsigned long)pager_audio_mode_rate(audio_cfg.mode), (unsigned long)audio_cfg.deviation_hz);
@@ -5711,12 +5869,9 @@ static void ble_handle_command(char *line)
             audio_cfg.deviation_hz = hz;
             pager_ble_printf("OK AUDIO DEV %lu\n", (unsigned long)hz);
         } else if (!strcmp(sub, "PWR")) {
-            unsigned p = PAGER_AUDIO_PWR_COUNT;
-            for (unsigned i = 0; val && i < PAGER_AUDIO_PWR_COUNT; i++)
-                if (!strcasecmp(val, pager_audio_power_name((pager_audio_power_t)i))) p = i;
-            if (p == PAGER_AUDIO_PWR_COUNT) { pager_ble_send("ERR USAGE: AUDIO PWR LOW|MID|HIGH\n"); return; }
-            audio_cfg.power = (pager_audio_power_t)p;
-            pager_ble_printf("OK AUDIO PWR %s (applies on next start)\n", pager_audio_power_name(audio_cfg.power));
+            /* Kept for old apps/scripts: same as the global TXPOWER. */
+            char cmd[32]; snprintf(cmd, sizeof(cmd), "TXPOWER %s", val ? val : "");
+            ble_handle_command(cmd);
         } else if (!strcmp(sub, "CTCSS")) {
             float hz = 0.0f;
             if (val && !strcasecmp(val, "OFF")) hz = 0.0f;
@@ -5726,10 +5881,39 @@ static void ble_handle_command(char *line)
             audio_cfg.ctcss_dhz = (uint32_t)(hz * 10.0f + 0.5f);
             pager_ble_send("OK AUDIO CTCSS (applies on next start)\n");
         } else {
-            pager_ble_send("ERR USAGE: AUDIO STATUS|STOP|TUNES|TONE [hz]|PLAY <x>|STREAM [VOICE]|RX [MHz]|FREQ|DEV|PWR|CTCSS|MODE NFM|WIDE|WFM|OVERRIDE ON|OFF\n");
+            pager_ble_send("ERR USAGE: AUDIO STATUS|STOP|TUNES|TONE [hz]|PLAY <x>|STREAM [VOICE] [PCM8]|RX [MHz]|SQL [AUTO|OFF|dBm]|AFC ON|OFF|SPK OFF|RX|TX|ON [1-4]|LOCAL ON|OFF|SCAN [kHz]|AUTOTUNE ON|OFF|RXOS <kHz>|RXDR <baud>|FREQ|DEV|PWR|CTCSS|MODE NFM|WIDE|WFM|OVERRIDE ON|OFF\n");
         }
 #undef AUDIO_TX_FAIL
 #endif /* AUDIO_ENABLE && BLE_ALLOW_AUDIO */
+    } else if (!strcmp(line, "TXPOWER")) {
+        /* TXPOWER            -> current global TX power
+         * TXPOWER <dBm>      -> -30|-20|-15|-10|0|5|7|10 (also LOW/MID/HIGH) */
+        if (args && !strncasecmp(args, "RAW", 3)) {
+            /* TXPOWER RAW <0x01-0xFF> | RAW OFF: calibration override, not saved */
+            const char *v = args + 3; while (*v == ' ') v++;
+            unsigned long b = strtoul(v, NULL, 0);
+            if (!strcasecmp(v, "OFF") || !*v) b = 0;
+            if (b > 0xFFUL) { pager_ble_send("ERR USAGE: TXPOWER RAW <0x01-0xFF>|OFF\n"); return; }
+            pager_txpower_set_raw((uint8_t)b);
+            if (b) pager_ble_printf("OK TXPOWER RAW 0x%02lX (all transmitters, until TXPOWER <dBm> or reboot)\n", b);
+            else pager_ble_printf("OK TXPOWER RAW OFF (%s, PA 0x%02X)\n", pager_txpower_name(pager_txpower_get()),
+                                  pager_txpower_pa_byte(0));
+        } else if (args && *args) {
+            pager_txpower_t p = pager_txpower_parse(args);
+            if (p == PAGER_TXPWR_COUNT) {
+                pager_ble_send("ERR USAGE: TXPOWER -30|-20|-15|-10|0|5|7|10 (dBm) or LOW|MID|HIGH\n");
+                return;
+            }
+            txpower_apply(p);
+            pager_ble_printf("OK TXPOWER %s PA 0x%02X (all transmitters)\n", pager_txpower_name(p),
+                             pager_txpower_pa_byte(0));
+        } else {
+            if (pager_txpower_raw())
+                pager_ble_printf("TXPOWER RAW 0x%02X\n", pager_txpower_raw());
+            else
+                pager_ble_printf("TXPOWER %s PA 0x%02X\n", pager_txpower_name(pager_txpower_get()),
+                                 pager_txpower_pa_byte(0));
+        }
     } else if (!strcmp(line, "NAME")) {
         /* NAME            -> current advertised name
          * NAME <text>     -> rename (1-20 printable chars), saved in NVS

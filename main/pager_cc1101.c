@@ -1,4 +1,6 @@
 #include "pager_cc1101.h"
+#include <strings.h>
+#include <stdlib.h>
 #include "pager_config.h"
 
 #include <string.h>
@@ -62,26 +64,35 @@ void pager_cc1101_write_reg(uint8_t addr, uint8_t val)
     cc_write((uint8_t)(addr & 0x3FU), val);
 }
 
+/* Burst access MUST be one SPI transaction: every polling_transmit raises
+ * CSn afterwards, which ends a CC1101 burst. The old header-then-data split
+ * made the chip read the first data byte as a new address byte, e.g. a
+ * PATABLE write of {0x0E,...} (-20 dBm) became "FREQ1 = 0x00" and moved the
+ * carrier by MHz; FIFO bursts (RFPKT) and rfcat PATABLE writes were hit too. */
+#define CC_BURST_MAX 64U
+
 void pager_cc1101_read_burst(uint8_t addr, uint8_t *buf, size_t len)
 {
-    if (!len)
-        return;
-    uint8_t header = (uint8_t)(addr | 0xC0); /* read + burst */
-    ESP_ERROR_CHECK(spi_tx(&header, 1));
-    uint8_t zero[1] = { 0 };
-    for (size_t i = 0; i < len; i++) {
-        uint8_t rx[1] = { 0 };
-        ESP_ERROR_CHECK(spi_txrx(zero, rx, 1));
-        buf[i] = rx[0];
+    while (len) {
+        size_t n = len > CC_BURST_MAX ? CC_BURST_MAX : len;
+        uint8_t tx[CC_BURST_MAX + 1] = { (uint8_t)(addr | 0xC0) };  /* read + burst */
+        uint8_t rx[CC_BURST_MAX + 1];
+        ESP_ERROR_CHECK(spi_txrx(tx, rx, n + 1U));
+        memcpy(buf, rx + 1, n);
+        buf += n; len -= n;
     }
 }
 
 void pager_cc1101_write_burst(uint8_t addr, const uint8_t *buf, size_t len)
 {
-    uint8_t header = (uint8_t)(addr | 0x40); /* write + burst */
-    ESP_ERROR_CHECK(spi_tx(&header, 1));
-    if (len)
-        ESP_ERROR_CHECK(spi_tx(buf, len));
+    do {
+        size_t n = len > CC_BURST_MAX ? CC_BURST_MAX : len;
+        uint8_t tx[CC_BURST_MAX + 1];
+        tx[0] = (uint8_t)(addr | 0x40);                          /* write + burst */
+        if (n) memcpy(tx + 1, buf, n);
+        ESP_ERROR_CHECK(spi_tx(tx, n + 1U));
+        buf += n; len -= n;
+    } while (len);
 }
 
 int pager_cc1101_rssi_dbm(void)
@@ -95,8 +106,52 @@ void pager_cc1101_set_patable(const uint8_t table[8])
     pager_cc1101_write_burst(CC1101_REG_PATABLE, table, 8);
 }
 
+static const uint8_t k_pa_table[4][PAGER_TXPWR_COUNT] = {
+    { 0x12, 0x0D, 0x1C, 0x34, 0x51, 0x85, 0xCB, 0xC2 },   /* 315 MHz */
+    { 0x12, 0x0E, 0x1D, 0x34, 0x60, 0x84, 0xC8, 0xC0 },   /* 433 MHz */
+    { 0x03, 0x0F, 0x1E, 0x27, 0x50, 0x81, 0xCB, 0xC2 },   /* 868 MHz */
+    { 0x03, 0x0E, 0x1E, 0x27, 0x8E, 0xCD, 0xC7, 0xC0 },   /* 915 MHz */
+};
+static const int8_t k_pa_dbm[PAGER_TXPWR_COUNT] = { -30, -20, -15, -10, 0, 5, 7, 10 };
+static const char *const k_pa_names[PAGER_TXPWR_COUNT] = {
+    "-30DBM", "-20DBM", "-15DBM", "-10DBM", "0DBM", "+5DBM", "+7DBM", "+10DBM" };
+static pager_txpower_t s_txpower = PAGER_TXPWR_P10;   /* old fixed TX_PATABLE_VALUE */
+static uint32_t s_last_freq_hz = 433920000UL;
+
+static uint8_t s_txpower_raw;
+void pager_txpower_set(pager_txpower_t p) { if (p < PAGER_TXPWR_COUNT) { s_txpower = p; s_txpower_raw = 0; } }
+void pager_txpower_set_raw(uint8_t pa) { s_txpower_raw = pa; }
+uint8_t pager_txpower_raw(void) { return s_txpower_raw; }
+pager_txpower_t pager_txpower_get(void) { return s_txpower; }
+int pager_txpower_dbm(pager_txpower_t p) { return p < PAGER_TXPWR_COUNT ? k_pa_dbm[p] : 0; }
+const char *pager_txpower_name(pager_txpower_t p) { return p < PAGER_TXPWR_COUNT ? k_pa_names[p] : "?"; }
+
+pager_txpower_t pager_txpower_parse(const char *s)
+{
+    if (!s || !*s) return PAGER_TXPWR_COUNT;
+    if (!strcasecmp(s, "LOW")) return PAGER_TXPWR_M10;
+    if (!strcasecmp(s, "MID")) return PAGER_TXPWR_0;
+    if (!strcasecmp(s, "HIGH") || !strcasecmp(s, "MAX")) return PAGER_TXPWR_P10;
+    char *end = NULL;
+    long v = strtol(s, &end, 10);
+    if (end == s || (*end && strncasecmp(end, "DBM", 3) && strncasecmp(end, " DBM", 4)))
+        return PAGER_TXPWR_COUNT;
+    for (unsigned i = 0; i < PAGER_TXPWR_COUNT; i++)
+        if (k_pa_dbm[i] == v) return (pager_txpower_t)i;
+    return PAGER_TXPWR_COUNT;
+}
+
+uint8_t pager_txpower_pa_byte(uint32_t freq_hz)
+{
+    if (s_txpower_raw) return s_txpower_raw;
+    uint32_t f = freq_hz ? freq_hz : s_last_freq_hz;
+    unsigned band = f < 400000000UL ? 0U : f < 600000000UL ? 1U : f < 890000000UL ? 2U : 3U;
+    return k_pa_table[band][s_txpower];
+}
+
 uint32_t cc1101_set_frequency(uint32_t frequency_hz)
 {
+    s_last_freq_hz = frequency_hz;
     uint64_t numerator = ((uint64_t)frequency_hz << 16) +
                          (CC1101_XTAL_HZ / 2U);
     uint32_t word = (uint32_t)(numerator / CC1101_XTAL_HZ);
