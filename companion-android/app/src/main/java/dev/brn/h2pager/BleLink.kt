@@ -43,6 +43,9 @@ class BleLink(
     private val onLog: (String) -> Unit,
     private val onConnected: (Boolean) -> Unit,
     private val onLine: (String) -> Unit,
+    private val audioInUuid: UUID? = null,
+    private val audioOutUuid: UUID? = null,
+    private val onAudio: (ByteArray) -> Unit = {},
 ) {
     private val mainHandler = Handler(Looper.getMainLooper())
 
@@ -50,6 +53,13 @@ class BleLink(
     private var gatt: BluetoothGatt? = null
     private var rxChar: BluetoothGattCharacteristic? = null
     private var txChar: BluetoothGattCharacteristic? = null
+    private var audioInChar: BluetoothGattCharacteristic? = null
+    private var audioOutChar: BluetoothGattCharacteristic? = null
+    private val audioQueue = ArrayDeque<ByteArray>()
+    private var audioInFlight = false
+    @Volatile var mtu = 23; private set
+    /** True when the firmware exposes the audio side-channel (music mode). */
+    val hasAudio: Boolean get() = audioInChar != null
     private var scanning = false
     private var rxBuffer = StringBuilder()
     private var pendingWrites = ArrayDeque<ByteArray>()
@@ -108,12 +118,18 @@ class BleLink(
     }
 
     private var discoveryStarted = false
+    private var cacheRefreshed = false
+
+    /** Hidden but long-stable API: BluetoothGatt.refresh() drops the cached table. */
+    private fun refreshGattCache(g: BluetoothGatt): Boolean = try {
+        g.javaClass.getMethod("refresh").invoke(g) as? Boolean ?: false
+    } catch (e: Exception) { false }
     private var fails133 = 0
     private var cccdTries = 0
 
     @SuppressLint("MissingPermission")
-    private fun enableNotifications(g: BluetoothGatt) {
-        val tx = txChar ?: return
+    private fun enableNotifications(g: BluetoothGatt, chr: BluetoothGattCharacteristic? = txChar) {
+        val tx = chr ?: return
         g.setCharacteristicNotification(tx, true)
         val d = tx.getDescriptor(cccdUuid) ?: return
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU)
@@ -147,7 +163,8 @@ class BleLink(
                     // status: 0 = we asked, 8 = link timeout, 19 = device hung up (e.g. pairing
                     // failed on its side), 22 = we hung up, 133 = generic connect failure.
                     onLog("Disconnected (status $status). Will retry…")
-                    rxChar = null; txChar = null
+                    rxChar = null; txChar = null; audioInChar = null; audioOutChar = null
+                    audioQueue.clear(); audioInFlight = false
                     g.close(); if (g === gatt) gatt = null; onConnected(false)
                     // Status 133 usually means Android's Bluetooth stack is still busy tearing
                     // down the previous attempt; reconnecting at once just produces another 133.
@@ -161,13 +178,33 @@ class BleLink(
         }
 
         @SuppressLint("MissingPermission")
-        override fun onMtuChanged(g: BluetoothGatt, mtu: Int, status: Int) { startDiscovery(g) }
+        override fun onMtuChanged(g: BluetoothGatt, mtu: Int, status: Int) {
+            if (status == BluetoothGatt.GATT_SUCCESS) this@BleLink.mtu = mtu
+            startDiscovery(g)
+        }
 
         @SuppressLint("MissingPermission")
         override fun onServicesDiscovered(g: BluetoothGatt, status: Int) {
             val svc = g.getService(serviceUuid) ?: run { onLog("Pager service not found."); return }
             rxChar = svc.getCharacteristic(rxUuid)
             txChar = svc.getCharacteristic(txUuid)
+            audioInChar = audioInUuid?.let { svc.getCharacteristic(it) }
+            audioOutChar = audioOutUuid?.let { svc.getCharacteristic(it) }
+            // Android caches a bonded device's GATT table and doesn't notice
+            // a firmware update that added characteristics (music mode).
+            // Clear the cache once and rediscover instead of reporting
+            // "no audio channel".
+            if (audioInUuid != null && audioInChar == null && !cacheRefreshed) {
+                cacheRefreshed = true
+                onLog("Stale GATT cache (firmware updated?), refreshing services…")
+                if (refreshGattCache(g)) {
+                    discoveryStarted = false
+                    mainHandler.postDelayed({ if (g === gatt) startDiscovery(g) }, 600)
+                    return
+                }
+            }
+            if (audioInUuid != null && audioInChar == null)
+                onLog("Pager has no audio channel: firmware without AUDIO_ENABLE, or cache still stale (toggle Bluetooth).")
             cccdTries = 0
             enableNotifications(g)
             if (txChar?.getDescriptor(cccdUuid) == null) { onLog("Connected! Log tab shows raw output."); onConnected(true) }
@@ -177,7 +214,14 @@ class BleLink(
         // once the notification-enable descriptor write has finished.
         override fun onDescriptorWrite(g: BluetoothGatt, d: BluetoothGattDescriptor, status: Int) {
             if (d.uuid != cccdUuid) return
+            if (d.characteristic.uuid == audioOutUuid) {
+                // Second CCCD (audio-out) done, whatever the result: now the link is usable.
+                onLog("Connected! Log tab shows raw output."); onConnected(true)
+                return
+            }
             if (status == BluetoothGatt.GATT_SUCCESS) {
+                val ao = audioOutChar
+                if (ao != null && ao.getDescriptor(cccdUuid) != null) { enableNotifications(g, ao); return }
                 onLog("Connected! Log tab shows raw output."); onConnected(true)
             } else if (cccdTries < 6) {
                 // Typically "insufficient authentication": the link is still pairing /
@@ -196,12 +240,17 @@ class BleLink(
 
         @Deprecated("Deprecated in Java")
         override fun onCharacteristicChanged(g: BluetoothGatt, c: BluetoothGattCharacteristic) {
-            onNotification(c.value ?: return)
+            val v = c.value ?: return
+            if (c.uuid == audioOutUuid) onAudio(v.copyOf()) else onNotification(v)
         }
 
         @Suppress("OVERRIDE_DEPRECATION")
         @SuppressLint("MissingPermission")
         override fun onCharacteristicWrite(g: BluetoothGatt, c: BluetoothGattCharacteristic, s: Int) {
+            if (c.uuid == audioInUuid) {
+                mainHandler.post { audioInFlight = false; writeInFlight = false; pumpWriteQueue() }
+                return
+            }
             writeInFlight = false
             // The firmware answers "insufficient resources" when its small command
             // queue is full (it is busy with a long RF command). Re-send instead of
@@ -240,11 +289,46 @@ class BleLink(
         pumpWriteQueue()
     }
 
+    /** Queue one ADPCM frame (write-without-response). Commands always go
+     *  first; if audio backs up, the oldest frames are dropped, not delayed. */
+    fun sendAudio(frame: ByteArray, lossy: Boolean = true) = mainHandler.post {
+        if (audioInChar == null || gatt == null) return@post
+        if (lossy) while (audioQueue.size >= 12) audioQueue.removeFirst()
+        audioQueue.addLast(frame)
+        pumpWriteQueue()
+    }
+
+    @SuppressLint("MissingPermission")
+    fun setHighPriority(on: Boolean) {
+        gatt?.requestConnectionPriority(
+            if (on) BluetoothGatt.CONNECTION_PRIORITY_HIGH else BluetoothGatt.CONNECTION_PRIORITY_BALANCED)
+    }
+
+    @SuppressLint("MissingPermission")
+    private fun pumpAudio(g: BluetoothGatt) {
+        val ch = audioInChar ?: return
+        val frame = audioQueue.removeFirstOrNull() ?: return
+        writeInFlight = true; audioInFlight = true
+        val ok = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU)
+            g.writeCharacteristic(ch, frame, BluetoothGattCharacteristic.WRITE_TYPE_NO_RESPONSE) ==
+                BluetoothStatusCodes.SUCCESS
+        else {
+            @Suppress("DEPRECATION") ch.value = frame
+            @Suppress("DEPRECATION") ch.writeType = BluetoothGattCharacteristic.WRITE_TYPE_NO_RESPONSE
+            @Suppress("DEPRECATION") g.writeCharacteristic(ch)
+        }
+        if (!ok) {
+            writeInFlight = false; audioInFlight = false
+            audioQueue.addFirst(frame)
+            mainHandler.postDelayed({ pumpWriteQueue() }, 5)
+        }
+    }
+
     @SuppressLint("MissingPermission")
     private fun pumpWriteQueue() {
         if (writeInFlight) return
         val rx = rxChar ?: return; val g = gatt ?: return
-        val bytes = pendingWrites.removeFirstOrNull() ?: return
+        val bytes = pendingWrites.removeFirstOrNull() ?: run { pumpAudio(g); return }
         writeInFlight = true
         inFlight = bytes
         val started = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU)

@@ -37,6 +37,15 @@ static const ble_uuid128_t uuid_rx = BLE_UUID128_INIT(
 static const ble_uuid128_t uuid_tx = BLE_UUID128_INIT(
     0x9E, 0xCA, 0xDC, 0x24, 0x0E, 0xE5, 0xA9, 0xE0,
     0x93, 0xF3, 0xA3, 0xB5, 0x03, 0x00, 0x40, 0x6E);
+/* Binary audio side-channels (same service, outside the NUS spec):
+ *   ...0004 audio-in:  phone -> device, write-no-response ADPCM frames
+ *   ...0005 audio-out: device -> phone, notify, RX audio bitstream */
+static const ble_uuid128_t uuid_audio_in = BLE_UUID128_INIT(
+    0x9E, 0xCA, 0xDC, 0x24, 0x0E, 0xE5, 0xA9, 0xE0,
+    0x93, 0xF3, 0xA3, 0xB5, 0x04, 0x00, 0x40, 0x6E);
+static const ble_uuid128_t uuid_audio_out = BLE_UUID128_INIT(
+    0x9E, 0xCA, 0xDC, 0x24, 0x0E, 0xE5, 0xA9, 0xE0,
+    0x93, 0xF3, 0xA3, 0xB5, 0x05, 0x00, 0x40, 0x6E);
 
 #if BLE_REQUIRE_PAIRING
 #define RX_SEC_FLAGS (BLE_GATT_CHR_F_WRITE_ENC | BLE_GATT_CHR_F_WRITE_AUTHEN)
@@ -45,6 +54,8 @@ static const ble_uuid128_t uuid_tx = BLE_UUID128_INIT(
 #endif
 
 static uint16_t tx_handle;
+static uint16_t audio_out_handle;
+static pager_ble_audio_sink_t audio_sink;
 static uint16_t conn_handle = BLE_HS_CONN_HANDLE_NONE;
 static uint8_t own_addr_type;
 static volatile bool active;
@@ -82,6 +93,22 @@ static int rx_access(uint16_t conn, uint16_t attr, struct ble_gatt_access_ctxt *
     return 0;
 }
 
+static int audio_in_access(uint16_t conn, uint16_t attr, struct ble_gatt_access_ctxt *ctxt,
+                           void *arg)
+{
+    (void)conn; (void)attr; (void)arg;
+    if (ctxt->op != BLE_GATT_ACCESS_OP_WRITE_CHR)
+        return BLE_ATT_ERR_UNLIKELY;
+    uint8_t buf[256];
+    uint16_t len = 0;
+    if (ble_hs_mbuf_to_flat(ctxt->om, buf, sizeof(buf), &len) != 0)
+        return BLE_ATT_ERR_INVALID_ATTR_VALUE_LEN;
+    pager_ble_audio_sink_t sink = audio_sink;
+    if (sink && len)
+        sink(buf, len);          /* runs on the NimBLE host task: keep it short */
+    return 0;
+}
+
 static int tx_access(uint16_t conn, uint16_t attr, struct ble_gatt_access_ctxt *ctxt,
                      void *arg)
 {
@@ -103,6 +130,17 @@ static const struct ble_gatt_svc_def gatt_services[] = {
                 .uuid = &uuid_tx.u,
                 .access_cb = tx_access,
                 .val_handle = &tx_handle,
+                .flags = BLE_GATT_CHR_F_NOTIFY,
+            },
+            {
+                .uuid = &uuid_audio_in.u,
+                .access_cb = audio_in_access,
+                .flags = BLE_GATT_CHR_F_WRITE_NO_RSP | RX_SEC_FLAGS,
+            },
+            {
+                .uuid = &uuid_audio_out.u,
+                .access_cb = tx_access,
+                .val_handle = &audio_out_handle,
                 .flags = BLE_GATT_CHR_F_NOTIFY,
             },
             {0},
@@ -388,6 +426,27 @@ void pager_ble_send(const char *text)
     }
 }
 
+void pager_ble_set_audio_sink(pager_ble_audio_sink_t sink)
+{
+    audio_sink = sink;
+}
+
+bool pager_ble_send_audio(const uint8_t *data, size_t len)
+{
+    if (!active || !link_authorized() || !data || !len)
+        return false;
+    struct os_mbuf *om = ble_hs_mbuf_from_flat(data, len);
+    if (!om)
+        return false;
+    /* ENOMEM = controller backlog: drop the frame, audio must not block. */
+    return ble_gatts_notify_custom(conn_handle, audio_out_handle, om) == 0;
+}
+
+uint16_t pager_ble_mtu(void)
+{
+    return conn_handle == BLE_HS_CONN_HANDLE_NONE ? 23U : ble_att_mtu(conn_handle);
+}
+
 void pager_ble_printf(const char *fmt, ...)
 {
     char buf[200];
@@ -410,5 +469,8 @@ uint32_t pager_ble_passkey(void) { return 0; }
 bool pager_ble_next_command(char *out, size_t out_len) { (void)out; (void)out_len; return false; }
 void pager_ble_send(const char *text) { (void)text; }
 void pager_ble_printf(const char *fmt, ...) { (void)fmt; }
+void pager_ble_set_audio_sink(pager_ble_audio_sink_t sink) { (void)sink; }
+bool pager_ble_send_audio(const uint8_t *data, size_t len) { (void)data; (void)len; return false; }
+uint16_t pager_ble_mtu(void) { return 23U; }
 
 #endif

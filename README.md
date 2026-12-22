@@ -10,6 +10,9 @@ For deeper reference docs beyond this overview, see `docs/`:
 - [`docs/DEVICE_BOM.md`](docs/DEVICE_BOM.md) — module-based device BOM + schematic for an SMD/reflow PCB.
 - [`docs/SCRIPTING.md`](docs/SCRIPTING.md) — `.scr` script language reference.
 - [`docs/COMPANION_APPS.md`](docs/COMPANION_APPS.md) — web and Android companion app structure.
+- [`docs/AUDIO.md`](docs/AUDIO.md) — music mode (NFM TX), walkie-talkie, audio RX, streaming/upload formats.
+- [`docs/PROTOCOLS.md`](docs/PROTOCOLS.md) — protocol coverage, Flipper-community parity, what the CC1101 can/can't do (DMR, M17, …).
+- [`docs/RF_STREAMING_SPEC.md`](docs/RF_STREAMING_SPEC.md) — CC1101 data modes and the binary RF streaming spec for the apps.
 - [`docs/TOOLS.md`](docs/TOOLS.md) — `tools/rfcat_serial_shim.py`, `tools/urh_bridge.py`.
 
 ## Hardware Pins

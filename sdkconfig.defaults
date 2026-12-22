@@ -27,3 +27,6 @@ CONFIG_BT_LE_SLEEP_ENABLE=y
 # ble_handle_command() plus the RF decoders and fprintf run on the main task;
 # the 3584-byte default overflowed into the adjacent heap block (TLSF assert).
 CONFIG_ESP_MAIN_TASK_STACK_SIZE=8192
+
+# Console on the native USB-Serial/JTAG link, bidirectional (serial command console + rfcat bridge read from it)
+CONFIG_ESP_CONSOLE_USB_SERIAL_JTAG=y

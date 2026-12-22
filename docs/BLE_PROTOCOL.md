@@ -139,6 +139,27 @@ resets it:
 | `BUZZER BEEP <freq_hz> [ms]` | Arbitrary tone. |
 | `BUZZER OFF` | Stop immediately. |
 
+## Music mode / audio (`AUDIO_ENABLE && BLE_ALLOW_AUDIO`)
+
+Full details, including the binary characteristics and frame formats, are
+in [`docs/AUDIO.md`](AUDIO.md).
+
+| Command | Reply |
+|---|---|
+| `AUDIO STATUS` | `AUDIO ON|OFF <state> FREQ=<hz> DEV=<hz> PWR=<p> CTCSS=<x.y>` |
+| `AUDIO STOP` | `OK AUDIO STOP` |
+| `AUDIO TUNES` | `TUNE <n> <name>` per tune |
+| `AUDIO TONE [hz]` | `OK AUDIO TONE <hz>` |
+| `AUDIO PLAY <n\|name\|file\|rtttl>` | `OK AUDIO PLAY`, later `AUDIO END <state>` |
+| `AUDIO STREAM` | `OK AUDIO STREAM IMA4 8000`, then frames on char `…0004` |
+| `AUDIO RX [MHz]` | `OK AUDIO RX <hz> BITS 16000`, then notifications on char `…0005` |
+| `AUDIO FREQ <MHz>` / `DEV <hz>` / `PWR LOW\|MID\|HIGH` / `CTCSS <hz>\|OFF` | `OK …` |
+| `AUDIO UPLOAD <name> <bytes>` | `OK UPLOAD READY …`, `UPLOAD <n>` acks, `OK UPLOADED <name> <n>` |
+| `AUDIO UPLOAD_ABORT` | `ERR UPLOAD ABORTED <name> <n>` |
+
+The RF pipe v2 proposal (pulses/bits/packets/registers over the same
+binary characteristics) is in [`docs/RF_STREAMING_SPEC.md`](RF_STREAMING_SPEC.md).
+
 ## Scripts (`SCRIPT_ENABLE`)
 
 | Command | Notes |

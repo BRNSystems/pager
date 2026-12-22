@@ -21,58 +21,75 @@ actions (e.g. deleting a file).
 
 ## Main menu (`UI_MENU`)
 
-Reached by holding BOOT from the live screen. Ten items (Up/Down to move,
-Select/BOOT-hold to enter):
+Hold BOOT from any screen to open it. Most-used items come first, and the
+cursor stays where you left it, so getting back to the last tool is a
+single hold. The title shows `MENU n/12`.
 
-1. **FILTER: MY RIC / ALL RIC** — toggle the history filter.
-2. **FREQ <n> MHZ** — enter the tuning screen (`UI_TUNE`).
-3. **MY RIC <n>** — set the RIC used by `FILTER MY`.
-4. **TX TEST PRESETS** — the transmit screen (`UI_TX`).
-5. **RF TOOLS** — the SubGHz tool submenu (`UI_RF`, below).
-6. **LIVE DISPLAY** — back to the live pager screen.
-7. **MESSAGE HISTORY** — browse decoded messages (`UI_HISTORY`).
-8. **SLEEP: ON / OFF (USB)** — light-sleep toggle.
-9. **BLE: …** — BLE status / advertising.
-10. **RETURN** — back to live.
+1. **LIVE DISPLAY** — the live pager screen.
+2. **RF TOOLS** — the SubGHz tool screen (`UI_RF`, below); reopens on the
+   last-used action.
+3. **MODE: &lt;preset&gt;** — hold to cycle and apply the CC1101 modulation
+   preset (OOK650/OOK270/FSK9K6/FSK2K4/GFSK9K9/POCSAG) straight from the
+   menu. It stays in sync with the phone's `RFPRESET`.
+4. **FREQ &lt;n&gt; MHZ** — the tuning screen (`UI_TUNE`).
+5. **MUSIC (NFM TX)** — music / audio screen (`UI_AUDIO`, below).
+6. **PAGE TX PRESETS** — the POCSAG transmit screen (`UI_TX`).
+7. **MESSAGE HISTORY** — decoded messages (`UI_HISTORY`).
+8. **FILTER: MY RIC / ALL RIC**
+9. **MY RIC &lt;n&gt;**
+10. **SLEEP: ON / OFF (USB)**
+11. **BLE: …**
+12. **BACK** — return to the screen the menu was opened from.
 
-## RF TOOLS submenu (`UI_RF`)
+## RF TOOLS (`UI_RF`)
 
-A single cycle-through-actions screen: BOOT/Select **tap** moves to the
-next action, BOOT/Select **hold** runs the highlighted one. Each action
-below runs the exact same path the phone's BLE command uses, so on-device
-and app behaviour cannot drift. Actions that aren't built into the current
-`pager_config.h` show `… : NOT BUILT`.
+The header shows the current frequency, the modulation preset and the
+`n/14` position. Tap moves to the next action and hold runs it. The display
+order puts mode selection and everyday tools first (internally the action
+ids are unchanged, see `rf_order[]` in `main.c`):
 
 | # | Action | What it does (BLE equivalent) |
 |---|---|---|
-| 0 | LOGGER: START/STOP | passive flash logger (`RFLOG ON/OFF`) |
-| 1 | SCAN + DECODE | capture + decode once |
-| 2 | REPLAY LAST SCAN | `RFPLAY` |
-| 3 | VIEW SAVED LOG | opens the saved-log browser (`UI_RFLOG`) |
-| 4 | CLEAR SAVED LOG | `RFLOGCLEAR` |
-| 5 | GIMMICK ROLL REPLAY | `RFROLLREPLAY` (novelty; **not** RollJam) |
-| 6 | RFCAT: START/STOP | USB rfcat bridge |
-| 7 | BUZZER TEST | test chirp |
-| 8 | **MOD: &lt;preset&gt;** | cycle & apply the CC1101 modulation preset (OOK/FSK/GFSK/POCSAG…) on-device |
-| 9 | **WAIT + CAPTURE** | `RFWAIT`; shows `N PULSES  −xx dBm` (or `NO SIGNAL`) using the live RSSI |
-| 10 | **RECORD: START/STOP** | unattended stream-to-flash recording (`RFREC`) |
-| 11 | **HUNTER: START/STOP** | noise-filtered hunter (`RFHUNT START/STOP`) |
-| 12 | **BROWSE FILES** | opens the file browser (`UI_FS`, below) over `.sub`/`.ook`/`.txt` |
-| 13 | **RUN SCRIPT** | opens the browser (`UI_FS`) over `.scr` |
+| 1 | **MOD: &lt;preset&gt;** | cycle & apply the CC1101 modulation preset |
+| 2 | WAIT + CAPTURE | `RFWAIT`; shows `N PULSES  −xx dBm` or `NO SIGNAL` |
+| 3 | SCAN + DECODE | capture + decode once |
+| 4 | REPLAY LAST SCAN | `RFPLAY` |
+| 5 | BROWSE FILES | file browser over `.sub/.ook/.txt/.wav/.u8/.rtttl` |
+| 6 | HUNTER: START/STOP | `RFHUNT START/STOP` |
+| 7 | RECORD: START/STOP | `RFREC` |
+| 8 | LOGGER: START/STOP | `RFLOG ON/OFF` |
+| 9 | VIEW SAVED LOG | saved-log browser (`UI_RFLOG`) |
+| 10 | RUN SCRIPT | browser over `.scr` |
+| 11 | CLEAR SAVED LOG | `RFLOGCLEAR` |
+| 12 | RFCAT: START/STOP | USB rfcat bridge |
+| 13 | BUZZER TEST | test chirp |
+| 14 | GIMMICK ROLL REPLAY | `RFROLLREPLAY` (novelty; **not** RollJam) |
 
-Items 8–13 are the on-device parity additions: before them, modulation
-presets, record, the hunter, the file browser and the script runner were
-phone-only.
+## MUSIC (`UI_AUDIO`)
+
+The header shows the music frequency. Tap/Down moves to the next row, Up
+to the previous one, and hold/Select-hold runs the row. Rows:
+
+- every built-in tune (`PLAY: SCALE`, `ODE JOY`, …)
+- `TEST TONE 1 KHZ`
+- `STREAM FROM PHONE`
+- `RX AUDIO TO PHONE`
+- `POWER: LOW/MID/HIGH`
+- `STOP`
+
+`ON AIR / OFF AIR` and the live status (`MELODY 12/40`, `STREAM 340 UR0`,
+`RX -71 DBM`, …) are shown below. See `docs/AUDIO.md`.
 
 ## File / script browser (`UI_FS`)
 
-Opened by RF TOOLS **BROWSE FILES** (lists `.sub`/`.ook`/`.txt`) or **RUN
+Opened by RF TOOLS **BROWSE FILES** (lists `.sub`/`.ook`/`.txt`/`.wav`/`.u8`/`.rtttl`) or **RUN
 SCRIPT** (lists `.scr`). It enumerates SPIFFS and shows one entry at a
 time:
 
 - **Up/Down**, or **BOOT tap** — pick the next/previous file.
 - **Select tap** — the primary action for the entry:
   - `.sub` / `.ook` → **load + replay** (`RFLOAD` then `RFPLAY`).
+  - `.wav` / `.u8` / `.rtttl` → **play over NFM** (`AUDIO PLAY`); tap again to stop.
   - `.txt` → **peek the note**: the first ~160 bytes are word-wrapped
     across the screen (a fun on-device notepad — drop any `.txt` on the
     device over `RFPUT`/the app editors and read it here). Up/Down or a

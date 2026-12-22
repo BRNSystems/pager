@@ -25,6 +25,11 @@ class CompanionService : Service() {
         const val ACTION_START = "dev.brn.h2pager.START"
         const val ACTION_STOP = "dev.brn.h2pager.STOP"
         const val ACTION_SEND = "dev.brn.h2pager.SEND"
+        const val ACTION_AUDIO = "dev.brn.h2pager.AUDIO"
+        const val EXTRA_AUDIO_MODE = "audio_mode"   // mic | file | stop | rx | rxstop
+        const val EXTRA_URI = "uri"
+        const val EXTRA_NAME = "name"
+        const val EXTRA_RECORD = "record"
         const val EXTRA_COMMAND = "command"
         const val EVENT = "dev.brn.h2pager.EVENT"
         const val EXTRA_KIND = "kind"
@@ -53,6 +58,13 @@ class CompanionService : Service() {
                 .setAction(ACTION_SEND).putExtra(EXTRA_COMMAND, command))
         }
 
+        fun audio(context: Context, mode: String, uri: android.net.Uri? = null, name: String? = null,
+                  record: Boolean = false) {
+            context.startService(Intent(context, CompanionService::class.java)
+                .setAction(ACTION_AUDIO).putExtra(EXTRA_AUDIO_MODE, mode).putExtra(EXTRA_RECORD, record)
+                .apply { uri?.let { putExtra(EXTRA_URI, it.toString()) }; name?.let { putExtra(EXTRA_NAME, it) } })
+        }
+
         fun recentLines(context: Context): List<String> =
             context.getSharedPreferences(PREFS, MODE_PRIVATE)
                 .getString(RECEIVED_LINES, "")!!.lineSequence()
@@ -63,6 +75,8 @@ class CompanionService : Service() {
     }
 
     private lateinit var link: BleLink
+    private lateinit var tx: AudioTxStreamer
+    private val rxPlayer = RxAudioPlayer()
     private lateinit var locationManager: LocationManager
     private val locationListener = object : LocationListener {
         override fun onLocationChanged(location: Location) {
@@ -84,8 +98,13 @@ class CompanionService : Service() {
                 broadcast(KIND_CONNECTED, "", it)
                 if (it) startLocationUpdates()
             },
-            onLine = { persistAndBroadcast(it) },
+            onLine = { uploadLine(it); persistAndBroadcast(it) },
+            audioInUuid = MainActivity.AUDIO_IN_UUID,
+            audioOutUuid = MainActivity.AUDIO_OUT_UUID,
+            onAudio = { rxPlayer.feed(it) },
         )
+        tx = AudioTxStreamer(applicationContext, { link.mtu - 3 }, { link.sendAudio(it) },
+            { broadcast(KIND_LOG, it) })
         locationManager = getSystemService(LOCATION_SERVICE) as LocationManager
     }
 
@@ -93,18 +112,169 @@ class CompanionService : Service() {
         when (intent?.action) {
             ACTION_STOP -> {
                 getSharedPreferences(PREFS, MODE_PRIVATE).edit().putBoolean("connected", false).apply()
+                tx.stop(); rxPlayer.stop()
                 link.destroy()
                 stopLocationUpdates()
                 stopForegroundCompat()
                 stopSelf()
             }
             ACTION_SEND -> intent.getStringExtra(EXTRA_COMMAND)?.let(link::send)
+            ACTION_AUDIO -> handleAudio(intent)
             ACTION_START, null -> when {
                 !hasBlePermissions() -> broadcast(KIND_LOG, "Bluetooth permission is not granted.")
                 !link.isConnected -> link.startScan()
             }
         }
         return START_STICKY
+    }
+
+    private fun handleAudio(intent: Intent) {
+        val mode = intent.getStringExtra(EXTRA_AUDIO_MODE) ?: return
+        val record = intent.getBooleanExtra(EXTRA_RECORD, false)
+        if (mode == "rec_mic") {                       // phone-only recording, no radio
+            if (!micGranted()) { broadcast(KIND_LOG, "Microphone permission is not granted."); return }
+            promoteForMic()
+            tx.startMic(send = false, recordTo = newRecording(this, "mic"))
+            return
+        }
+        if (mode == "rec_stop") { tx.stop(); return }
+        if (mode !in setOf("stop", "rxstop", "walkie_off") && !link.hasAudio) {
+            broadcast(KIND_LOG, "Pager firmware has no audio channel (flash a build with AUDIO_ENABLE)."); return
+        }
+        when (mode) {
+            "mic", "file" -> {
+                walkie = false
+                finishRx()
+                link.setHighPriority(true)
+                link.send(if (mode == "mic") "AUDIO STREAM VOICE" else "AUDIO STREAM")
+                if (mode == "mic") {
+                    if (!micGranted()) { broadcast(KIND_LOG, "Microphone permission is not granted."); return }
+                    promoteForMic()
+                    tx.startMic(recordTo = if (record) newRecording(this, "mic_tx") else null)
+                } else {
+                    val uri = intent.getStringExtra(EXTRA_URI)?.let(android.net.Uri::parse) ?: return
+                    tx.startFile(uri)
+                }
+            }
+            "upload" -> {
+                val uri = intent.getStringExtra(EXTRA_URI)?.let(android.net.Uri::parse) ?: return
+                val name = intent.getStringExtra(EXTRA_NAME) ?: "music.wav"
+                startUpload(uri, name)
+            }
+            "stop" -> { tx.stop(); link.send("AUDIO STOP"); link.setHighPriority(false) }
+            "rx" -> {
+                tx.stop(); link.setHighPriority(true); rxPlayer.start()
+                if (record) rxPlayer.record(newRecording(this, "rx"))
+                link.send("AUDIO RX")
+            }
+            "rxstop" -> { finishRx(); link.send("AUDIO STOP"); link.setHighPriority(false) }
+            // ── walkie-talkie: idle = listening, PTT held = mic on air ────
+            "walkie_on" -> {
+                walkieRecord = record; walkie = true
+                tx.stop(); link.setHighPriority(true); startWalkieRx()
+            }
+            "ptt_down" -> {
+                if (!walkie) return
+                if (!micGranted()) { broadcast(KIND_LOG, "Microphone permission is not granted."); return }
+                main.removeCallbacks(walkieBackToRx)
+                finishRx()
+                promoteForMic()
+                link.send("AUDIO STREAM VOICE")
+                tx.startMic(recordTo = if (walkieRecord) newRecording(this, "walkie_tx") else null)
+            }
+            "ptt_up" -> {
+                if (!walkie) return
+                tx.stop()
+                // let the pager drain its ~200 ms jitter buffer before unkeying
+                main.postDelayed(walkieBackToRx, 350)
+            }
+            "walkie_off" -> {
+                walkie = false; main.removeCallbacks(walkieBackToRx)
+                tx.stop(); finishRx(); link.send("AUDIO STOP"); link.setHighPriority(false)
+            }
+        }
+    }
+
+    // ── convert + upload a song to the pager's flash ───────────────────
+    private val main = android.os.Handler(android.os.Looper.getMainLooper())
+    /** BleLink is single-threaded (main looper); background threads go through here. */
+    private fun sendMain(cmd: String) = main.post { link.send(cmd) }
+
+    @Volatile private var upAcked = 0L
+    @Volatile private var upState = 0      // 0 idle, 1 waiting READY, 2 sending, 3 done/failed
+
+    private fun uploadLine(line: String) {
+        when {
+            line.startsWith("OK UPLOAD READY") -> upState = 2
+            line.startsWith("UPLOAD ") -> line.substringAfter(' ').toLongOrNull()?.let { upAcked = it }
+            line.startsWith("OK UPLOADED") || line.startsWith("ERR UPLOAD") || line.startsWith("ERR NO SPACE") ->
+                upState = 3
+        }
+    }
+
+    private fun startUpload(uri: android.net.Uri, name: String) {
+        if (upState == 1 || upState == 2) { broadcast(KIND_LOG, "Upload already running."); return }
+        Thread({
+            try {
+                broadcast(KIND_LOG, "Converting to 8 kHz IMA-ADPCM…")
+                val wav = convertToImaWav(applicationContext, uri)
+                broadcast(KIND_LOG, "Uploading $name (${wav.size / 1024} KB, ~${wav.size / 4056} s of audio)…")
+                upAcked = 0; upState = 1
+                main.post { link.setHighPriority(true) }
+                sendMain("AUDIO UPLOAD $name ${wav.size}")
+                var waited = 0
+                while (upState == 1 && waited < 5000) { Thread.sleep(20); waited += 20 }
+                if (upState != 2) { broadcast(KIND_LOG, "Pager did not accept the upload."); upState = 0; return@Thread }
+                val chunk = (link.mtu - 3).coerceIn(20, 240)
+                var off = 0; var lastPct = -1
+                while (off < wav.size && upState == 2) {
+                    if (off - upAcked >= 4096) { Thread.sleep(5); continue }   // pager window
+                    val n = minOf(chunk, wav.size - off)
+                    link.sendAudio(wav.copyOfRange(off, off + n), lossy = false)
+                    off += n
+                    val pct = off * 100 / wav.size
+                    if (pct / 10 != lastPct / 10) { lastPct = pct; broadcast(KIND_LOG, "Upload $pct%") }
+                }
+                var w = 0
+                while (upState == 2 && w < 10_000) { Thread.sleep(20); w += 20 }
+            } catch (e: Exception) {
+                broadcast(KIND_LOG, "Upload failed: ${e.message}")
+                sendMain("AUDIO UPLOAD_ABORT")
+            } finally {
+                upState = 0
+                main.post { link.setHighPriority(false) }
+            }
+        }, "audio-upload").start()
+    }
+
+    private var walkie = false
+    private var walkieRecord = false
+    private val walkieBackToRx = Runnable { if (walkie) startWalkieRx() }
+
+    private fun startWalkieRx() {
+        rxPlayer.start()
+        if (walkieRecord) rxPlayer.record(newRecording(this, "walkie_rx"))
+        link.send("AUDIO RX")
+    }
+
+    private fun finishRx() {
+        rxPlayer.stop()?.let { broadcast(KIND_LOG, "Saved ${it.name}") }
+    }
+
+    private fun micGranted() =
+        ContextCompat.checkSelfPermission(this, Manifest.permission.RECORD_AUDIO) == PackageManager.PERMISSION_GRANTED
+
+    /** Android 14+ only lets a service record while it holds the microphone
+     *  foreground type; it has to be added while the app is in front. */
+    private fun promoteForMic() {
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.R) return
+        try {
+            startForeground(NOTIFICATION_ID, buildNotification(),
+                ServiceInfo.FOREGROUND_SERVICE_TYPE_CONNECTED_DEVICE or ServiceInfo.FOREGROUND_SERVICE_TYPE_LOCATION or
+                    ServiceInfo.FOREGROUND_SERVICE_TYPE_MICROPHONE)
+        } catch (e: Exception) {
+            broadcast(KIND_LOG, "Mic streaming only while the app is open (${e.javaClass.simpleName}).")
+        }
     }
 
     private fun hasBlePermissions() =
@@ -152,13 +322,15 @@ class CompanionService : Service() {
         }
     }
 
+    private fun buildNotification() = NotificationCompat.Builder(this, CHANNEL_ID)
+        .setSmallIcon(android.R.drawable.stat_sys_data_bluetooth)
+        .setContentTitle("H2 Pager")
+        .setContentText("Keeping the pager connection active")
+        .setOngoing(true)
+        .build()
+
     private fun startForegroundCompat() {
-        val notification = NotificationCompat.Builder(this, CHANNEL_ID)
-            .setSmallIcon(android.R.drawable.stat_sys_data_bluetooth)
-            .setContentTitle("H2 Pager")
-            .setContentText("Keeping the pager connection active")
-            .setOngoing(true)
-            .build()
+        val notification = buildNotification()
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
             startForeground(NOTIFICATION_ID, notification,
                 ServiceInfo.FOREGROUND_SERVICE_TYPE_CONNECTED_DEVICE or ServiceInfo.FOREGROUND_SERVICE_TYPE_LOCATION)
@@ -176,6 +348,7 @@ class CompanionService : Service() {
     override fun onBind(intent: Intent?): IBinder? = null
 
     override fun onDestroy() {
+        tx.stop(); rxPlayer.stop()
         link.destroy()
         stopLocationUpdates()
         super.onDestroy()

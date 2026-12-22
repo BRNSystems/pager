@@ -31,6 +31,13 @@ class MainActivity : AppCompatActivity() {
         val RX_UUID: UUID      = UUID.fromString("6e400002-b5a3-f393-e0a9-e50e24dcca9e")
         val TX_UUID: UUID      = UUID.fromString("6e400003-b5a3-f393-e0a9-e50e24dcca9e")
         val CCCD_UUID: UUID    = UUID.fromString("00002902-0000-1000-8000-00805f9b34fb")
+        // Music-mode side channels (see docs/AUDIO.md)
+        val AUDIO_IN_UUID: UUID  = UUID.fromString("6e400004-b5a3-f393-e0a9-e50e24dcca9e")
+        val AUDIO_OUT_UUID: UUID = UUID.fromString("6e400005-b5a3-f393-e0a9-e50e24dcca9e")
+
+        // Tab order: everyday tools first, the raw log last.
+        val TABS = listOf("Pager", "SubGHz", "Capture", "Music", "Tools", "Log")
+        val LOG_TAB = TABS.indexOf("Log")
 
         private val FA_LINE_RE   = Regex("""^FA ([\d.]+) (-?\d+)$""")
         private val SCAN_LINE_RE = Regex("""^([\d.]+) (-?\d+)$""")
@@ -109,6 +116,9 @@ class MainActivity : AppCompatActivity() {
     internal lateinit var fileBrowser: LinearLayout
     internal lateinit var scrFiles: LinearLayout
     internal lateinit var scrOut: TextView
+    // music
+    internal lateinit var musicFiles: LinearLayout
+    internal lateinit var recList: LinearLayout
 
     // ── Action buttons (enabled on connect) ───────────────────────────────
     internal val actionButtons = mutableListOf<Button>()
@@ -136,6 +146,23 @@ class MainActivity : AppCompatActivity() {
         registerForActivityResult(ActivityResultContracts.RequestMultiplePermissions()) { g ->
             if (g.values.all { it }) ensureGpsPermissions()
             else log("Bluetooth permissions denied.")
+        }
+
+    // Music mode: pick a song to stream live or convert+upload to the pager.
+    internal var pickAudioForUpload = false
+    internal val pickAudio =
+        registerForActivityResult(ActivityResultContracts.OpenDocument()) { uri ->
+            if (uri == null) return@registerForActivityResult
+            runCatching { contentResolver.takePersistableUriPermission(uri, Intent.FLAG_GRANT_READ_URI_PERMISSION) }
+            if (pickAudioForUpload) {
+                val base = (uri.lastPathSegment ?: "song").substringAfterLast('/').substringBeforeLast('.')
+                    .replace(Regex("[^A-Za-z0-9_-]"), "_").take(24).ifEmpty { "song" }
+                CompanionService.audio(this, "upload", uri, "$base.wav")
+            } else CompanionService.audio(this, "file", uri)
+        }
+    internal val micPermLauncher =
+        registerForActivityResult(ActivityResultContracts.RequestPermission()) { ok ->
+            if (ok) CompanionService.audio(this, "mic") else log("Microphone permission denied.")
         }
 
     private val gpsPermLauncher =
@@ -180,6 +207,9 @@ class MainActivity : AppCompatActivity() {
         }
         topBar.addView(statusDot); topBar.addView(statusLabel); topBar.addView(connectBtn)
         root.addView(topBar)
+        // Frequency + modulation mode live here, on every tab, instead of
+        // being buried at the bottom of Capture / Tools.
+        root.addView(buildRadioBar())
 
         // ── Content frame ──────────────────────────────────────────────────
         val contentFrame = FrameLayout(this).apply {
@@ -195,7 +225,7 @@ class MainActivity : AppCompatActivity() {
             setPadding(dp(12), dp(6), dp(12), dp(6))
             setBackgroundColor(Color.parseColor("#0d1117"))
             visibility = View.GONE
-            setOnClickListener { showTab(0) }
+            setOnClickListener { showTab(LOG_TAB) }
         }
         root.addView(miniLog)
 
@@ -205,7 +235,7 @@ class MainActivity : AppCompatActivity() {
             setBackgroundColor(Color.parseColor("#161b22"))
             setPadding(dp(4), dp(6), dp(4), dp(6))
         }
-        listOf("Log", "Pager", "SubGHz", "Capture", "Tools").forEachIndexed { idx, name ->
+        TABS.forEachIndexed { idx, name ->
             val tv = TextView(this).apply {
                 text = name; gravity = Gravity.CENTER; textSize = 11f
                 setPadding(0, dp(8), 0, dp(6))
@@ -218,11 +248,12 @@ class MainActivity : AppCompatActivity() {
         root.addView(tabBar)
 
         // ── Build & register panels ────────────────────────────────────────
-        tabPanels += buildLogPanel()
         tabPanels += buildPagerPanel()
         tabPanels += buildSubGhzPanel()
         tabPanels += buildCapturePanel()
+        tabPanels += buildMusicPanel()
         tabPanels += buildToolsPanel()
+        tabPanels += buildLogPanel()
         tabPanels.forEach { p -> p.visibility = View.GONE; contentFrame.addView(p) }
 
         // targetSdk 35+ enforces edge-to-edge (no opt-out) -- the window draws
@@ -246,7 +277,7 @@ class MainActivity : AppCompatActivity() {
         tabPanels.getOrNull(currentTab)?.visibility = View.GONE
         tabPanels[idx].visibility = View.VISIBLE
         currentTab = idx
-        miniLog.visibility = if (idx == 0 || miniLines.isEmpty()) View.GONE else View.VISIBLE
+        miniLog.visibility = if (idx == LOG_TAB || miniLines.isEmpty()) View.GONE else View.VISIBLE
         tabButtons.forEachIndexed { i, tv ->
             if (i == idx) {
                 tv.setTextColor(Color.parseColor("#3fb950"))
@@ -481,7 +512,7 @@ class MainActivity : AppCompatActivity() {
         logView.append("$line\n")
         miniLines.addLast(line); while (miniLines.size > 3) miniLines.removeFirst()
         miniLog.text = miniLines.joinToString("\n")
-        if (currentTab != 0) miniLog.visibility = View.VISIBLE
+        if (currentTab != LOG_TAB) miniLog.visibility = View.VISIBLE
         logScroll.post { logScroll.fullScroll(ScrollView.FOCUS_DOWN) }
     }
 
@@ -489,11 +520,41 @@ class MainActivity : AppCompatActivity() {
     // BLE line handler
     // ======================================================================
 
+    private var regDialogOpen = false
+    private val REG_RE = Regex("""ERR AUDIO REG (.+?) \| (.+?) \(AUDIO OVERRIDE""")
+
+    /** Firmware refused an audio TX that breaks SK/EU SRD rules: warn, allow override. */
+    private fun showRegWarning(reason: String, cmd: String) = runOnUiThread {
+        if (regDialogOpen) return@runOnUiThread
+        regDialogOpen = true
+        val what = when {
+            cmd == "STREAM VOICE" -> "voice from the phone microphone"
+            cmd.startsWith("STREAM") -> "a song streamed from the phone"
+            cmd.startsWith("TONE") -> "a test tone"
+            else -> "music (" + cmd.removePrefix("PLAY ") + ")"
+        }
+        android.app.AlertDialog.Builder(this)
+            .setTitle("⚠ Regulatory warning")
+            .setMessage("$reason\n\nYou're about to transmit $what. Under the SK/EU SRD " +
+                "general authorisation (VPR-02/2022) that isn't allowed with the current " +
+                "frequency/power: voice is OK on 434.040–434.790 MHz at ≤10 mW, " +
+                "and music/tones are excluded from all SRD bands.\n\n" +
+                "Transmit anyway? Warnings stay off until you turn the override off or the pager restarts.")
+            .setPositiveButton("Transmit anyway") { _, _ -> send("AUDIO OVERRIDE ON") }
+            .setNegativeButton("Cancel") { _, _ ->
+                if (cmd == "STREAM") CompanionService.audio(this, "stop")
+            }
+            .setOnDismissListener { regDialogOpen = false }
+            .show()
+    }
+
     private fun handleLine(line: String) {
+        REG_RE.find(line)?.let { m -> showRegWarning(m.groupValues[1], m.groupValues[2]); log(line); return }
         // ── Replies shown where the user expects them (and filling fields) ──
         if (collectingRics) RICS_RE.matchEntire(line)?.let { m ->
             addRicRow(m.groupValues[1], m.groupValues[2]); log(line); return
         }
+        if (line.startsWith("OK UPLOADED")) autoHandler.postDelayed({ refreshFiles() }, 300)
         FILE_CHANGED_RE.find(line)?.let { m ->
             val name = m.groupValues[2].lowercase()
             autoHandler.postDelayed({ if (name.endsWith(".scr")) refreshScripts() else refreshFiles() }, 300)
@@ -617,6 +678,9 @@ class MainActivity : AppCompatActivity() {
         if (collectingFileList) {
             val fname = line.trim().substringBefore(' ')
             if (fname.endsWith(".sub") || fname.endsWith(".ook")) { addFileBrowserRow(fname); return }
+            if (fname.endsWith(".wav") || fname.endsWith(".u8") || fname.endsWith(".rtttl")) {
+                addMusicFileRow(fname); return
+            }
         }
         if (line == "OK" || line.startsWith("OK ")) {
             collectingFileList = false; collectingScriptList = false
@@ -747,7 +811,8 @@ class MainActivity : AppCompatActivity() {
     )
 
     internal fun refreshFiles() {
-        collectingFileList = true; fileBrowser.removeAllViews(); send("RFLS", silent = true)
+        collectingFileList = true; fileBrowser.removeAllViews(); musicFiles.removeAllViews()
+        send("RFLS", silent = true)
     }
     internal fun refreshScripts() {
         collectingScriptList = true; scrFiles.removeAllViews(); send("SCRIPT LIST", silent = true)

@@ -34,3 +34,12 @@ bool pager_ble_next_command(char *out, size_t out_len);
 /* Send text to the phone (split across notifications). No-op if not authorized. */
 void pager_ble_send(const char *text);
 void pager_ble_printf(const char *fmt, ...) __attribute__((format(printf, 1, 2)));
+
+/* Binary audio side-channel (see pager_audio.h). The sink is called on the
+ * NimBLE host task for every write to the audio-in characteristic. */
+typedef void (*pager_ble_audio_sink_t)(const uint8_t *data, size_t len);
+void pager_ble_set_audio_sink(pager_ble_audio_sink_t sink);
+/* Notify one frame on the audio-out characteristic; drops it (returns
+ * false) instead of blocking when the controller is backed up. */
+bool pager_ble_send_audio(const uint8_t *data, size_t len);
+uint16_t pager_ble_mtu(void);

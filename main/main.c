@@ -20,6 +20,7 @@
 #include <stdio.h>
 #include <stdint.h>
 #include <stdbool.h>
+#include <ctype.h>
 #include <string.h>
 #include <stdlib.h>
 #include <unistd.h>
@@ -47,6 +48,8 @@
 #include "nvs.h"
 #include "nvs_flash.h"
 #include "esp_spiffs.h"
+#include "driver/usb_serial_jtag.h"
+#include "driver/usb_serial_jtag_vfs.h"
 #include "pager_ble.h"
 #include "pager_brute.h"
 #include "pager_buzzer.h"
@@ -60,6 +63,7 @@
 #include "pager_rfcat.h"
 #include "pager_rfcode.h"
 #include "pager_tx.h"
+#include "pager_audio.h"
 #include "pocsag_bch.h"
 
 static const char *TAG = "pager";
@@ -472,6 +476,9 @@ static bool radio_tool_busy(void)
 #if RF_BRUTE_ENABLE
         || pager_brute_active()
 #endif
+#if AUDIO_ENABLE
+        || pager_audio_active()
+#endif
         ;
 }
 
@@ -500,7 +507,7 @@ static uint32_t rtc_now(void)
     return (tv.tv_sec >= 1577836800L) ? (uint32_t)tv.tv_sec : 0U;
 }
 
-#define MENU_ITEM_COUNT 10U
+#define MENU_ITEM_COUNT 12U
 
 #define HISTORY_STORAGE_VERSION 2U        /* bumped: struct grew + moved to SPIFFS */
 #define HISTORY_NVS_NAMESPACE "pager"
@@ -778,7 +785,15 @@ enum {
     UI_RF,     /* "RF TOOLS": one-button access to the logger/scan/replay */
     UI_RFLOG,  /* browse the saved RF log, same pattern as UI_HISTORY */
     UI_FA,     /* frequency analyzer / spectrum view */
-    UI_FS      /* browse saved files (.sub/.ook) or scripts (.scr) */
+    UI_FS,     /* browse saved files (.sub/.ook) or scripts (.scr) */
+    UI_AUDIO   /* music mode: NFM tones/tunes/stream out of the CC1101 */
+};
+
+/* Main-menu rows, most-used first (the old order buried RF tools, the
+ * modulation mode and the frequency behind settings). */
+enum {
+    MENU_LIVE, MENU_RF, MENU_MODE, MENU_FREQ, MENU_AUDIO, MENU_TX,
+    MENU_HISTORY, MENU_FILTER, MENU_MYRIC, MENU_SLEEP, MENU_BLE, MENU_BACK
 };
 
 static TickType_t page_alert_until;
@@ -791,6 +806,23 @@ static uint32_t tune_candidate_hz;
 static unsigned menu_scroll;
 static unsigned rf_action_index;
 static unsigned rf_preset_index;   /* cursor for the on-device modulation-preset cycle */
+static unsigned audio_item;        /* cursor on the MUSIC screen */
+#if AUDIO_ENABLE
+static pager_audio_cfg_t audio_cfg = {
+    .freq_hz = AUDIO_DEFAULT_FREQ_HZ,
+    .deviation_hz = AUDIO_DEFAULT_DEV_HZ,
+    .power = PAGER_AUDIO_PWR_LOW,
+    .ctcss_dhz = 0,
+    .max_s = AUDIO_MAX_S,
+};
+static bool audio_ensure_tx(bool voice);
+static void audio_stop_all(void);
+static bool audio_start_rx(uint32_t freq_hz);
+static bool audio_play(const char *what);
+static char audio_err[48] = ""; /* why the last audio start failed */
+static bool audio_override;     /* user accepted the SRD warning this session */
+static uint32_t audio_warn_tick; /* on-device: SEL again within 10 s = override */
+#endif
 static unsigned rflog_cursor;
 static char rf_status_text[32] = "TAP: NEXT; HOLD: GO";
 
@@ -954,19 +986,26 @@ static void ui_draw_menu(void)
         !pager_ble_active() ? "BLE: OFF" :
         pager_ble_authorized() ? "BLE: PHONE LINKED" :
         pager_ble_connected() ? "BLE: PAIRING" : "BLE: ON (ADV)";
-    const char *items[] = {
-        monitor_mode ? "FILTER: ALL RIC" : "FILTER: MY RIC",
-        frequency_item,
-        own_ric_item,
-        "TX TEST PRESETS",
-        "RF TOOLS",
-        "LIVE DISPLAY",
-        "MESSAGE HISTORY",
-        light_sleep_enabled ? "SLEEP: ON" : "SLEEP: OFF (USB)",
-        ble_item,
-        "RETURN"
+    char mode_item[24];
+    snprintf(mode_item, sizeof(mode_item), "MODE: %s",
+             cc1101_preset_count() ? cc1101_preset_name(rf_preset_index) : "-");
+    const char *items[MENU_ITEM_COUNT] = {
+        [MENU_LIVE] = "LIVE DISPLAY",
+        [MENU_RF] = "RF TOOLS",
+        [MENU_MODE] = mode_item,
+        [MENU_FREQ] = frequency_item,
+        [MENU_AUDIO] = AUDIO_ENABLE ? "MUSIC (NFM TX)" : "MUSIC: NOT BUILT",
+        [MENU_TX] = "PAGE TX PRESETS",
+        [MENU_HISTORY] = "MESSAGE HISTORY",
+        [MENU_FILTER] = monitor_mode ? "FILTER: ALL RIC" : "FILTER: MY RIC",
+        [MENU_MYRIC] = own_ric_item,
+        [MENU_SLEEP] = light_sleep_enabled ? "SLEEP: ON" : "SLEEP: OFF (USB)",
+        [MENU_BLE] = ble_item,
+        [MENU_BACK] = "BACK",
     };
-    oled_text(0, 0, "PAGER MENU");
+    char title[24];
+    snprintf(title, sizeof(title), "MENU %u/%u", menu_cursor + 1U, MENU_ITEM_COUNT);
+    oled_text(0, 0, title);
     for (unsigned row = 0; row < 5U; row++) {
         unsigned item = menu_scroll + row;
         if (item >= MENU_ITEM_COUNT)
@@ -985,6 +1024,81 @@ static void ui_draw_menu(void)
     oled_text(0, 49, "UP/DN MOVE; SEL OK");
     oled_text(0, 57, "BOOT TAP NEXT / HOLD");
 }
+
+#if AUDIO_ENABLE
+/* MUSIC rows: every built-in tune, then the fixed actions below. */
+enum { AUDIO_ROW_TONE, AUDIO_ROW_STREAM, AUDIO_ROW_RX, AUDIO_ROW_POWER, AUDIO_ROW_STOP, AUDIO_FIXED_ROWS };
+static unsigned audio_row_count(void) { return pager_audio_tune_count() + AUDIO_FIXED_ROWS; }
+
+static void ui_draw_audio(void)
+{
+    char line[28];
+    snprintf(line, sizeof(line), "MUSIC %lu.%03lu NFM",
+             (unsigned long)(audio_cfg.freq_hz / 1000000UL),
+             (unsigned long)((audio_cfg.freq_hz / 1000UL) % 1000UL));
+    oled_text(0, 0, line);
+    unsigned tunes = pager_audio_tune_count();
+    if (audio_item < tunes) {
+        snprintf(line, sizeof(line), "PLAY: %s", pager_audio_tune_name(audio_item));
+    } else {
+        switch (audio_item - tunes) {
+        case AUDIO_ROW_TONE:   strlcpy(line, "TEST TONE 1 KHZ", sizeof(line)); break;
+        case AUDIO_ROW_STREAM: strlcpy(line, "STREAM FROM PHONE", sizeof(line)); break;
+        case AUDIO_ROW_RX:     strlcpy(line, "RX AUDIO TO PHONE", sizeof(line)); break;
+        case AUDIO_ROW_POWER:
+            snprintf(line, sizeof(line), "POWER: %s", pager_audio_power_name(audio_cfg.power));
+            break;
+        default:               strlcpy(line, "STOP", sizeof(line)); break;
+        }
+    }
+    oled_text(0, 14, line);
+    snprintf(line, sizeof(line), "%u/%u", (audio_item + 1U) % 100U, audio_row_count() % 100U);
+    oled_text(104, 14, line);
+    oled_text(0, 30, pager_audio_active() ? "ON AIR" : "OFF AIR");
+    if (!pager_audio_active() && !strncmp(audio_err, "REG ", 4)) {
+        oled_text(0, 39, audio_err + 4);
+        oled_text(0, 49, "!! SEL AGAIN = TX ANYWAY");
+    } else {
+        oled_text(0, 39, pager_audio_status());
+        oled_text(0, 49, "UP/DN PICK; SEL GO");
+    }
+    oled_text(0, 57, "BOOT TAP NEXT / HOLD");
+}
+
+static void audio_execute(void)
+{
+    unsigned tunes = pager_audio_tune_count();
+    /* A regulatory warning is on screen: pressing SEL again within 10 s
+     * means "transmit anyway" (one shot, like the phone's dialog). */
+    bool was_override = audio_override;
+    if (!strncmp(audio_err, "REG ", 4) && xTaskGetTickCount() - audio_warn_tick < pdMS_TO_TICKS(10000))
+        audio_override = true;
+    audio_err[0] = '\0';
+    if (audio_item < tunes) {
+        char idx[12];
+        snprintf(idx, sizeof(idx), "%u", audio_item);
+        audio_play(idx);
+    } else switch (audio_item - tunes) {
+    case AUDIO_ROW_TONE:
+        if (audio_ensure_tx(false)) pager_audio_tone(1000U);
+        break;
+    case AUDIO_ROW_STREAM:
+        if (audio_ensure_tx(false)) pager_audio_stream_begin();
+        break;
+    case AUDIO_ROW_RX:
+        audio_start_rx(audio_cfg.freq_hz);
+        break;
+    case AUDIO_ROW_POWER:
+        audio_cfg.power = (pager_audio_power_t)((audio_cfg.power + 1U) % PAGER_AUDIO_PWR_COUNT);
+        break;
+    default:
+        audio_stop_all();
+        break;
+    }
+    if (!strncmp(audio_err, "REG ", 4)) audio_warn_tick = xTaskGetTickCount();
+    audio_override = was_override;
+}
+#endif /* AUDIO_ENABLE */
 
 static void ui_draw_tune(void)
 {
@@ -1016,6 +1130,25 @@ static void ui_draw_tx(void)
 }
 
 #define RF_ACTION_COUNT 14U
+/* Display order of the RF TOOLS actions (values are the action ids used by
+ * rf_action_label()/rf_tools_execute()). Mode select and the everyday
+ * capture/replay tools come first; maintenance and novelty last. */
+static const uint8_t rf_order[RF_ACTION_COUNT] = {
+    8,  /* MOD: preset          */
+    9,  /* WAIT + CAPTURE        */
+    1,  /* SCAN + DECODE         */
+    2,  /* REPLAY LAST SCAN      */
+    12, /* BROWSE FILES          */
+    11, /* HUNTER                */
+    10, /* RECORD                */
+    0,  /* LOGGER                */
+    3,  /* VIEW SAVED LOG        */
+    13, /* RUN SCRIPT            */
+    4,  /* CLEAR SAVED LOG       */
+    6,  /* RFCAT                 */
+    7,  /* BUZZER TEST           */
+    5,  /* GIMMICK ROLL REPLAY   */
+};
 static const char *rf_action_label(unsigned index)
 {
 #if !RF_RAW_ENABLE
@@ -1073,8 +1206,16 @@ static const char *rf_action_label(unsigned index)
 
 static void ui_draw_rf(void)
 {
-    oled_text(0, 0, "RF TOOLS");
-    oled_text(0, 16, rf_action_label(rf_action_index));
+    char head[28];
+    snprintf(head, sizeof(head), "RF %lu.%03lu %s",
+             (unsigned long)(radio_frequency_hz / 1000000UL),
+             (unsigned long)((radio_frequency_hz / 1000UL) % 1000UL),
+             cc1101_preset_count() ? cc1101_preset_name(rf_preset_index) : "");
+    oled_text(0, 0, head);
+    char pos[12];
+    snprintf(pos, sizeof(pos), "%u/%u", rf_action_index + 1U, RF_ACTION_COUNT);
+    oled_text(104, 0, pos);
+    oled_text(0, 16, rf_action_label(rf_order[rf_action_index]));
     oled_text(0, 32, rf_status_text);
     oled_text(0, 49, "UP/DN ACTION; SEL GO");
     oled_text(0, 57, "BOOT TAP NEXT / HOLD");
@@ -1150,6 +1291,10 @@ static void ui_render(void)
 #endif
     else if (ui_screen == UI_FS)
         ui_draw_fs();
+#if AUDIO_ENABLE
+    else if (ui_screen == UI_AUDIO)
+        ui_draw_audio();
+#endif
     else
         ui_draw_live();
     if (hold_cue_visible) {
@@ -1196,6 +1341,10 @@ static void ui_short_press(void)
         ui_next_tx_message();
     } else if (ui_screen == UI_RF) {
         rf_action_index = (rf_action_index + 1U) % RF_ACTION_COUNT;
+#if AUDIO_ENABLE
+    } else if (ui_screen == UI_AUDIO) {
+        audio_item = (audio_item + 1U) % audio_row_count();
+#endif
 #if RF_RAW_ENABLE && RF_LOG_ENABLE
     } else if (ui_screen == UI_RFLOG) {
         if (rf_log_count)
@@ -1248,16 +1397,24 @@ static void ui_long_press(void)
         ui_render();
         return;
     }
+#if AUDIO_ENABLE
+    if (ui_screen == UI_AUDIO) {
+        audio_execute();
+        ui_render();
+        return;
+    }
+#endif
     if (ui_screen != UI_MENU) {
+        /* The cursor is kept where it was: re-entering the tool you just
+         * left is one hold, not a scroll through the whole list. */
         menu_return_screen = ui_screen;
         ui_screen = UI_MENU;
-        menu_cursor = 0;
         ui_render();
         return;
     }
 
     switch (menu_cursor) {
-    case 0:
+    case MENU_FILTER:
         monitor_mode = !monitor_mode;
         history_count = 0;
         history_head = 0;
@@ -1266,35 +1423,45 @@ static void ui_long_press(void)
         history_storage_save();
         setting_save_u8(FILTER_NVS_KEY, monitor_mode ? 1U : 0U);
         break;
-    case 1:
+    case MENU_FREQ:
         tune_candidate_hz = radio_frequency_hz;
         ui_screen = UI_TUNE;
         break;
-    case 2:
+    case MENU_MYRIC:
         ui_select_next_my_ric();
         break;
-    case 3:
+    case MENU_TX:
         tx_ric_preset_index = my_ric_preset_index;
         tx_message_index = 0;
         ui_screen = UI_TX;
         break;
-    case 4:
-        rf_action_index = 0;
+    case MENU_RF:
         strlcpy(rf_status_text, "TAP: NEXT; HOLD: GO", sizeof(rf_status_text));
-        ui_screen = UI_RF;
+        ui_screen = UI_RF;                /* keeps the last-used action */
         break;
-    case 5:
+    case MENU_MODE:                       /* cycle + apply the modulation preset */
+        if (cc1101_preset_count()) {
+            rf_preset_index = (rf_preset_index + 1U) % cc1101_preset_count();
+            cc1101_apply_preset(rf_preset_index);
+        }
+        break;
+    case MENU_AUDIO:
+#if AUDIO_ENABLE
+        ui_screen = UI_AUDIO;
+#endif
+        break;
+    case MENU_LIVE:
         ui_screen = UI_LIVE;
         break;
-    case 6:
+    case MENU_HISTORY:
         ui_screen = UI_HISTORY;
         history_cursor = 0;
         text_page = 0;
         break;
-    case 7:
+    case MENU_SLEEP:
         ui_toggle_light_sleep();
         break;
-    case 8:
+    case MENU_BLE:
         ui_toggle_ble();
         break;
     default:
@@ -1333,6 +1500,15 @@ static void ui_handle_button(ui_button_id_t button, bool long_press)
             fs_execute(long_press);
             ui_note_activity();
             ui_render();
+#if AUDIO_ENABLE
+        } else if (ui_screen == UI_AUDIO) {
+            if (long_press)
+                audio_execute();
+            else
+                audio_item = (audio_item + 1U) % audio_row_count();
+            ui_note_activity();
+            ui_render();
+#endif
         } else if (ui_screen == UI_MENU || ui_screen == UI_TUNE) {
             ui_long_press();
         } else if (ui_screen == UI_HISTORY) {
@@ -1373,6 +1549,12 @@ static void ui_handle_button(ui_button_id_t button, bool long_press)
         rf_action_index = button == BUTTON_UP
             ? (rf_action_index + RF_ACTION_COUNT - 1U) % RF_ACTION_COUNT
             : (rf_action_index + 1U) % RF_ACTION_COUNT;
+#if AUDIO_ENABLE
+    } else if (ui_screen == UI_AUDIO) {
+        audio_item = button == BUTTON_UP
+            ? (audio_item + audio_row_count() - 1U) % audio_row_count()
+            : (audio_item + 1U) % audio_row_count();
+#endif
 #if RF_RAW_ENABLE && RF_LOG_ENABLE
     } else if (ui_screen == UI_RFLOG) {
         if (rf_log_count)
@@ -1986,6 +2168,9 @@ static bool ui_allows_light_sleep(TickType_t now)
 #if RFCAT_ENABLE
         pager_rfcat_active() ||
 #endif
+#if AUDIO_ENABLE
+        pager_audio_active() ||
+#endif
         message_active || batch_locked ||
         (int32_t)(now - page_alert_until) < 0 ||
         now - ui_last_activity < pdMS_TO_TICKS(OLED_IDLE_OFF_MS))
@@ -2184,6 +2369,207 @@ static void rf_raw_end(void)
     ESP_ERROR_CHECK(gptimer_start(sample_timer));
     reset_receiver_after_wake();
 }
+
+
+#if AUDIO_ENABLE
+/* ------------------------------ music mode -------------------------------- */
+
+/* Why the last audio start failed, for the "ERR ..." reply. */
+
+
+static const char *radio_busy_reason(void)
+{
+#if RF_RAW_ENABLE && RF_LOG_ENABLE
+    if (rf_log_active) return "RF LOGGER ON (RFLOG OFF)";
+#endif
+#if RF_RAW_ENABLE
+    if (rf_stream_active) return "RF STREAM ON (RFSTREAM STOP)";
+    if (rf_rec_active) return "RF RECORD ON (RFREC STOP)";
+#endif
+#if FA_BINS > 0
+    if (rf_fa_active) return "ANALYZER ON (RFFAN STOP)";
+#endif
+#if RF_HUNT_ENABLE && RF_PRINCETON_ENABLE
+    if (rf_hunt_active) return "HUNTER ON (RFHUNT STOP)";
+#endif
+#if RF_BRUTE_ENABLE
+    if (pager_brute_active()) return "BRUTE ON (RFBRUTE STOP)";
+#endif
+#if AUDIO_ENABLE
+    if (pager_audio_active()) return "AUDIO ON (AUDIO STOP)";
+#endif
+    return "RADIO BUSY";
+}
+
+/* SK VPR-02/2022 (EU 2022/180) SRD check for an audio transmission.
+ * voice = microphone / walkie; anything else (tunes, files, songs, tones) is
+ * "other audio", which every SRD row excludes. NULL = fine. Advisory only:
+ * the user can override (AUDIO OVERRIDE ON / confirm dialog / SEL again). */
+static const char *audio_reg_problem(uint32_t f, pager_audio_power_t pwr, bool voice)
+{
+    bool b433 = f >= 433050000UL && f <= 434790000UL;
+    bool b869v = f >= 869700000UL && f <= 870000000UL;
+    if (!b433 && !b869v)
+        return (f >= 863000000UL && f <= 870000000UL) ? "NO AUDIO IN THIS SRD BAND"
+                                                      : "OUTSIDE SRD BANDS (HAM ONLY)";
+    if (!voice)
+        return "MUSIC/TONES BANNED ON SRD";
+    if (b433 && f < 434040000UL && pwr > PAGER_AUDIO_PWR_MID)
+        return "VOICE <434.04 MAX 1MW (MID)";
+    if (b869v && pwr > PAGER_AUDIO_PWR_MID)
+        return "869.7-870 MAX 5MW (MID)";
+    return NULL;
+}
+
+/* Key up the NFM transmitter if it isn't already (pauses POCSAG RX). */
+static bool audio_ensure_tx(bool voice)
+{
+    const char *reg = audio_reg_problem(audio_cfg.freq_hz, audio_cfg.power, voice);
+    if (reg && !audio_override) {
+        snprintf(audio_err, sizeof(audio_err), "REG %s", reg);
+        return false;
+    }
+    if (reg)
+        ESP_LOGW(TAG, "audio TX outside SRD rules (overridden): %s", reg);
+    if (pager_audio_active() && !pager_audio_rx_active())
+        return true;
+    if (pager_audio_rx_active()) {
+        pager_audio_stop();
+    } else {
+        if (radio_tool_busy()) {
+            strlcpy(audio_err, radio_busy_reason(), sizeof(audio_err));
+            return false;
+        }
+        rf_raw_begin();
+    }
+    esp_err_t err = pager_audio_start(PIN_CC1101_GDO0, &audio_cfg);
+    if (err != ESP_OK) {
+        snprintf(audio_err, sizeof(audio_err), "TX START %s", esp_err_to_name(err));
+        rf_raw_end();
+        return false;
+    }
+    return true;
+}
+
+static void audio_stop_all(void)
+{
+    if (!pager_audio_active())
+        return;
+    pager_audio_stop();
+    rf_raw_end();
+}
+
+static bool audio_start_rx(uint32_t freq_hz)
+{
+    if (pager_audio_active()) {
+        pager_audio_stop();
+    } else if (radio_tool_busy()) {
+        strlcpy(audio_err, radio_busy_reason(), sizeof(audio_err));
+        return false;
+    } else {
+        rf_raw_begin();
+    }
+    esp_err_t err = pager_audio_rx_start(PIN_CC1101_GDO0, freq_hz, audio_cfg.deviation_hz);
+    if (err != ESP_OK) {
+        snprintf(audio_err, sizeof(audio_err), "RX START %s", esp_err_to_name(err));
+        rf_raw_end();
+        return false;
+    }
+    return true;
+}
+
+/* Play a built-in tune by index or name, or a SPIFFS file by name. */
+static bool audio_play(const char *what)
+{
+    char *end = NULL;
+    unsigned long idx = strtoul(what, &end, 10);
+    const char *tune = NULL;
+    if (end && end != what && !*end)
+        tune = pager_audio_tune((unsigned)idx);
+    for (unsigned i = 0; !tune && i < pager_audio_tune_count(); i++)
+        if (!strcasecmp(what, pager_audio_tune_name(i)))
+            tune = pager_audio_tune(i);
+    if (!tune && strchr(what, ':') && strchr(what, '=')) /* inline RTTTL */
+        tune = what;
+    if (!audio_ensure_tx(false))
+        return false;
+    bool ok;
+    if (tune) {
+        ok = pager_audio_play_rtttl(tune);
+    } else {
+        char path[72];
+        snprintf(path, sizeof(path), "/spiffs/%s", what);
+        ok = pager_audio_play_file(path);
+    }
+    if (!ok)
+        audio_stop_all();
+    return ok;
+}
+#endif /* AUDIO_ENABLE */
+
+
+#if AUDIO_ENABLE
+/* ---- binary upload over the BLE audio-in characteristic ----
+ * AUDIO UPLOAD <name> <bytes>: the following writes on audio-in are raw file
+ * bytes instead of ADPCM frames. The host task only copies into a ring; the
+ * main loop does the (slow, blocking) SPIFFS writes and acknowledges every
+ * 2 KB with "UPLOAD <received>", which the phone uses as its send window. */
+#define UPLOAD_RING_SIZE 8192U
+static uint8_t *upload_ring;
+static volatile uint32_t upload_wr, upload_rd;
+static volatile bool upload_overflow;
+static FILE *upload_fp;
+static uint32_t upload_left, upload_done, upload_acked;
+static char upload_name[48];
+
+static void ble_audio_sink(const uint8_t *data, size_t len)
+{
+    if (upload_fp && upload_ring) {
+        if (UPLOAD_RING_SIZE - (upload_wr - upload_rd) < len) { upload_overflow = true; return; }
+        uint32_t wr = upload_wr;
+        for (size_t i = 0; i < len; i++) upload_ring[(wr + i) % UPLOAD_RING_SIZE] = data[i];
+        upload_wr = wr + (uint32_t)len;
+        return;
+    }
+    pager_audio_stream_push(data, len);
+}
+
+static void upload_finish(const char *result)
+{
+    if (upload_fp) fclose(upload_fp);
+    upload_fp = NULL;
+    free(upload_ring);
+    upload_ring = NULL;
+    pager_ble_printf("%s %s %lu\n", result, upload_name, (unsigned long)upload_done);
+}
+
+static void upload_service(void)
+{
+    if (!upload_fp) return;
+    if (upload_overflow) {
+        upload_finish("ERR UPLOAD OVERFLOW");
+        return;
+    }
+    uint8_t chunk[256];
+    while (upload_rd != upload_wr && upload_left) {
+        uint32_t n = 0;
+        while (n < sizeof(chunk) && upload_rd + n != upload_wr && n < upload_left) {
+            chunk[n] = upload_ring[(upload_rd + n) % UPLOAD_RING_SIZE];
+            n++;
+        }
+        if (fwrite(chunk, 1, n, upload_fp) != n) { upload_finish("ERR UPLOAD WRITE (flash full?)"); return; }
+        upload_rd += n;
+        upload_left -= n;
+        upload_done += n;
+    }
+    if (!upload_left) {
+        upload_finish("OK UPLOADED");
+    } else if (upload_done - upload_acked >= 2048U) {
+        upload_acked = upload_done;
+        pager_ble_printf("UPLOAD %lu\n", (unsigned long)upload_done);
+    }
+}
+#endif
 
 /* Send widths as one or more "<prefix> w1,w2,w3,...\n" notification lines. */
 static void ble_send_widths(const char *prefix, const uint16_t *widths, size_t count)
@@ -2769,12 +3155,19 @@ static rf_remote_t *rf_remote_find(const char *name)
 /* pager_brute.c's send callback: encode one code in the named fixed-code
  * protocol and transmit it, exactly like RFCODESEND does for a single
  * code. */
+/* One encode-then-transmit pulse buffer shared by brute force, RFCODESEND,
+ * RFLOGPLAY and remote playback. They all run on the main task and never
+ * overlap; four private 5-7 KB statics used to eat ~26 KB of DRAM, which
+ * starved the heap (BLE advertising updates and music mode failed). */
+#define RF_TX_SCRATCH_LEN (RF_PRINCETON_MAX_REPEATS * 70U)
+static uint16_t rf_tx_scratch[RF_TX_SCRATCH_LEN];
+
 static void rf_brute_send(const char *protocol, uint32_t code,
                           uint32_t pulse_us, unsigned repeats, uint32_t freq_hz)
 {
-    static uint16_t widths[RF_PRINCETON_MAX_REPEATS * 70U];
+    uint16_t *widths = rf_tx_scratch;
     size_t count = pager_rfcode_encode(protocol, code, pulse_us, repeats,
-                                       widths, sizeof(widths) / sizeof(widths[0]));
+                                       widths, RF_TX_SCRATCH_LEN);
     if (!count)
         return;
     pager_ook_transmit(cc_dev, PIN_CC1101_GDO0, freq_hz, widths, count);
@@ -2980,12 +3373,13 @@ static void rf_tools_execute(void)
     strlcpy(rf_status_text, "RF: NOT BUILT", sizeof(rf_status_text));
 #else
 #if RF_LOG_ENABLE
-    if (rf_action_index != 0 && rf_log_active) {
+    unsigned rf_act = rf_order[rf_action_index];
+    if (rf_act != 0 && rf_log_active) {
         strlcpy(rf_status_text, "STOP LOGGER FIRST", sizeof(rf_status_text));
         return;
     }
 #endif
-    switch (rf_action_index) {
+    switch (rf_act) {
     case 0:
 #if RF_LOG_ENABLE
         rf_log_set_active(!rf_log_active);
@@ -3179,7 +3573,10 @@ static void fs_browse_load(bool scripts)
             ? (n > 4 && !strcasecmp(nm + n - 4, ".scr"))
             : (n > 4 && (!strcasecmp(nm + n - 4, ".sub") ||
                          !strcasecmp(nm + n - 4, ".ook") ||
-                         !strcasecmp(nm + n - 4, ".txt")));
+                         !strcasecmp(nm + n - 4, ".txt") ||
+                         !strcasecmp(nm + n - 4, ".wav") ||
+                         (n > 3 && !strcasecmp(nm + n - 3, ".u8")) ||
+                         (n > 6 && !strcasecmp(nm + n - 6, ".rtttl"))));
         if (match)
             strlcpy(fs_names[fs_count++], nm, sizeof(fs_names[0]));
     }
@@ -3212,6 +3609,27 @@ static void fs_execute(bool long_press)
     }
     size_t nlen = strlen(name);
     bool is_txt = nlen > 4 && !strcasecmp(name + nlen - 4, ".txt");
+#if AUDIO_ENABLE
+    bool is_audio = (nlen > 4 && !strcasecmp(name + nlen - 4, ".wav")) ||
+                    (nlen > 3 && !strcasecmp(name + nlen - 3, ".u8")) ||
+                    (nlen > 6 && !strcasecmp(name + nlen - 6, ".rtttl"));
+    if (is_audio && !long_press) {         /* play it on the NFM transmitter */
+        if (pager_audio_active()) { audio_stop_all(); return; }
+        bool was_override = audio_override;
+        if (!strncmp(audio_err, "REG ", 4) && xTaskGetTickCount() - audio_warn_tick < pdMS_TO_TICKS(10000))
+            audio_override = true;              /* second tap = TX anyway */
+        audio_err[0] = '\0';
+        if (!audio_play(name) && !strncmp(audio_err, "REG ", 4)) {
+            audio_warn_tick = xTaskGetTickCount();
+            ESP_LOGW(TAG, "%s: tap again within 10 s to transmit anyway", audio_err + 4);
+#if BUZZER_ENABLE
+            pager_buzzer_beep(400U, 300U);
+#endif
+        }
+        audio_override = was_override;
+        return;
+    }
+#endif
     if (is_txt && !long_press) {           /* peek a .txt note right on the OLED */
         char path[72];
         snprintf(path, sizeof(path), "/spiffs/%s", name);
@@ -3449,6 +3867,11 @@ static void ble_handle_command(char *line)
 #endif
 #if BUZZER_ENABLE && BLE_ALLOW_BUZZER
                        "BUZZER TEST | BEEP <freq_hz> [ms] | OFF\n"
+#if AUDIO_ENABLE && BLE_ALLOW_AUDIO
+                       "AUDIO STATUS|STOP|TUNES|TONE [hz]|PLAY <tune|file>|STREAM|RX [MHz]\n"
+                       "AUDIO FREQ <MHz>|DEV <hz>|PWR LOW|MID|HIGH|CTCSS <hz>|OFF  -- NFM music mode\n"
+                       "AUDIO UPLOAD <name> <bytes>  -- binary file upload on the audio-in char\n"
+#endif
 #endif
                        );
     } else if (!strcmp(line, "STATUS")) {
@@ -4360,11 +4783,10 @@ static void ble_handle_command(char *line)
             pulse_us = RF_PRINCETON_DEFAULT_PULSE_US;
         if (!repeats)
             repeats = RF_PRINCETON_DEFAULT_REPEATS;
-        static uint16_t code_widths[RF_PRINCETON_MAX_REPEATS * 70U]; /* 70 ≥ 2+33*2 for any protocol */
+        uint16_t *code_widths = rf_tx_scratch; /* 70/repeat ≥ 2+33*2 for any protocol */
         size_t count = pager_rfcode_encode(protocol_name, code, pulse_us, repeats,
                                            code_widths,
-                                           sizeof(code_widths) /
-                                           sizeof(code_widths[0]));
+                                           RF_TX_SCRATCH_LEN);
         if (!count) {
             pager_ble_printf("ERR UNKNOWN PROTOCOL OR ENCODE FAILED. PROTOCOLS: %s\n",
                              pager_rfcode_protocol_names());
@@ -4469,12 +4891,11 @@ static void ble_handle_command(char *line)
         }
         rf_log_entry_t *lpe = rf_log_at_age((unsigned)log_n);
         if (!lpe) { pager_ble_send("ERR NO SUCH ENTRY\n"); return; }
-        static uint16_t logplay_widths[RF_PRINCETON_MAX_REPEATS * 50U];
+        uint16_t *logplay_widths = rf_tx_scratch;
         size_t lp_count = pager_rfcode_encode(lpe->protocol, lpe->code, lpe->pulse_us,
                                               RF_PRINCETON_DEFAULT_REPEATS,
                                               logplay_widths,
-                                              sizeof(logplay_widths) /
-                                              sizeof(logplay_widths[0]));
+                                              RF_TX_SCRATCH_LEN);
         if (!lp_count) { pager_ble_send("ERR ENCODE FAILED\n"); return; }
         pager_ble_printf("PLAYING %s %06lX\n", lpe->protocol, (unsigned long)lpe->code);
         rf_raw_begin();
@@ -4700,6 +5121,7 @@ static void ble_handle_command(char *line)
             for (unsigned pi = 0; pi < cc1101_preset_count(); pi++) {
                 if (!strcasecmp(args, cc1101_preset_name(pi))) {
                     cc1101_apply_preset(pi);
+                    rf_preset_index = pi;     /* keep the OLED MODE row in sync */
                     reset_receiver_after_wake();
                     pager_ble_printf("OK PRESET %s\n", cc1101_preset_name(pi));
                     found_p = true;
@@ -4774,7 +5196,7 @@ static void ble_handle_command(char *line)
 #if RF_PKT_ENABLE && BLE_ALLOW_RF_PKT
     } else if (!strcmp(line, "RFPEEK")) {
         uint32_t addr;
-        if (radio_tool_busy()) { pager_ble_send("ERR BUSY, STOP THE RUNNING RF TOOL FIRST\n"); return; }
+        if (radio_tool_busy()) { pager_ble_printf("ERR BUSY: %s\n", radio_busy_reason()); return; }
         if (!args || !parse_u32(args, 0x3FU, &addr)) {
             pager_ble_send("ERR USAGE: RFPEEK <reg 0-63>\n");
             return;
@@ -4782,7 +5204,7 @@ static void ble_handle_command(char *line)
         pager_ble_printf("PEEK %02lX=%02X\n", (unsigned long)addr,
                          pager_radio_peek((uint8_t)addr));
     } else if (!strcmp(line, "RFPOKE")) {
-        if (radio_tool_busy()) { pager_ble_send("ERR BUSY, STOP THE RUNNING RF TOOL FIRST\n"); return; }
+        if (radio_tool_busy()) { pager_ble_printf("ERR BUSY: %s\n", radio_busy_reason()); return; }
         char *val_s = args ? strchr(args, ' ') : NULL;
         uint32_t addr, val;
         if (val_s) *val_s++ = '\0';
@@ -4794,7 +5216,7 @@ static void ble_handle_command(char *line)
         pager_ble_send("OK\n");
     } else if (!strcmp(line, "RFSTROBE")) {
         uint32_t cmdb;
-        if (radio_tool_busy()) { pager_ble_send("ERR BUSY, STOP THE RUNNING RF TOOL FIRST\n"); return; }
+        if (radio_tool_busy()) { pager_ble_printf("ERR BUSY: %s\n", radio_busy_reason()); return; }
         if (!args || !parse_u32(args, 0xFFU, &cmdb)) {
             pager_ble_send("ERR USAGE: RFSTROBE <strobe byte, hex or dec>\n");
             return;
@@ -4803,7 +5225,7 @@ static void ble_handle_command(char *line)
         pager_ble_printf("OK MARCSTATE=%02X\n", cc_read_status(CC1101_REG_MARCSTATE) & 0x1FU);
     } else if (!strcmp(line, "RFPKTCFG")) {
         /* RFPKTCFG <2fsk|gfsk|ask|4fsk|msk> <drate> <chanbw> <sync_hex> <len> [MHz] */
-        if (radio_tool_busy()) { pager_ble_send("ERR BUSY, STOP THE RUNNING RF TOOL FIRST\n"); return; }
+        if (radio_tool_busy()) { pager_ble_printf("ERR BUSY: %s\n", radio_busy_reason()); return; }
         char *toks[6] = {0};
         char *tok = args;
         unsigned nt = 0;
@@ -4844,7 +5266,7 @@ static void ble_handle_command(char *line)
         pager_ble_send("OK PKTCFG\n");
     } else if (!strcmp(line, "RFPKTTX")) {
         /* RFPKTTX <hex bytes, no spaces> */
-        if (radio_tool_busy()) { pager_ble_send("ERR BUSY, STOP THE RUNNING RF TOOL FIRST\n"); return; }
+        if (radio_tool_busy()) { pager_ble_printf("ERR BUSY: %s\n", radio_busy_reason()); return; }
         if (!args || !*args || (strlen(args) & 1U) || strlen(args) > 122U) {
             pager_ble_send("ERR USAGE: RFPKTTX <even-length hex, <=122 chars>\n");
             return;
@@ -4864,7 +5286,7 @@ static void ble_handle_command(char *line)
         pager_ble_send(ok ? "OK SENT\n" : "ERR SEND FAILED\n");
     } else if (!strcmp(line, "RFPKTRX")) {
         uint32_t timeout_ms = 1000U;
-        if (radio_tool_busy()) { pager_ble_send("ERR BUSY, STOP THE RUNNING RF TOOL FIRST\n"); return; }
+        if (radio_tool_busy()) { pager_ble_printf("ERR BUSY: %s\n", radio_busy_reason()); return; }
         if (args && *args && !parse_u32(args, 60000U, &timeout_ms)) {
             pager_ble_send("ERR USAGE: RFPKTRX [timeout_ms]\n");
             return;
@@ -4901,7 +5323,7 @@ static void ble_handle_command(char *line)
                                  (unsigned long)total, (unsigned long)pager_brute_last_code());
             }
         } else if (args && !strcasecmp(args, "START") && sub) {
-            if (radio_tool_busy()) { pager_ble_send("ERR BUSY, STOP THE RUNNING RF TOOL FIRST\n"); return; }
+            if (radio_tool_busy()) { pager_ble_printf("ERR BUSY: %s\n", radio_busy_reason()); return; }
             char *toks[7] = {0};
             char *tok = sub;
             unsigned nt = 0;
@@ -4939,7 +5361,7 @@ static void ble_handle_command(char *line)
              * One continuous transmission covering the whole <bits>
              * keyspace -- see pager_rfcode.h. Not paced like START: it
              * is a single bounded send, done by the time this returns. */
-            if (radio_tool_busy()) { pager_ble_send("ERR BUSY, STOP THE RUNNING RF TOOL FIRST\n"); return; }
+            if (radio_tool_busy()) { pager_ble_printf("ERR BUSY: %s\n", radio_busy_reason()); return; }
             char *toks[4] = {0};
             char *tok = sub;
             unsigned nt = 0;
@@ -5037,7 +5459,7 @@ static void ble_handle_command(char *line)
                 (unsigned)RF_TESTSIG_MAX_S);
             return;
         }
-        if (radio_tool_busy()) { pager_ble_send("ERR BUSY, STOP THE RUNNING RF TOOL FIRST\n"); return; }
+        if (radio_tool_busy()) { pager_ble_printf("ERR BUSY: %s\n", radio_busy_reason()); return; }
         TickType_t now = xTaskGetTickCount();
         if (s_testsig_last && (now - s_testsig_last) < pdMS_TO_TICKS(RF_TESTSIG_COOLDOWN_MS)) {
             pager_ble_printf("ERR COOLDOWN, WAIT %lu MORE MS\n",
@@ -5084,7 +5506,7 @@ static void ble_handle_command(char *line)
     } else if (!strcmp(line, "RFCAT")) {
         if (args && !strcasecmp(args, "ON")) {
             if (radio_tool_busy()) {
-                pager_ble_send("ERR BUSY, STOP THE RUNNING RF TOOL FIRST\n");
+                pager_ble_printf("ERR BUSY: %s\n", radio_busy_reason());
             } else if (pager_rfcat_start()) {
                 rfcat_wanted = true;
                 setting_save_u8(RFCAT_NVS_KEY, 1U);
@@ -5130,6 +5552,141 @@ static void ble_handle_command(char *line)
             pager_ble_send("ERR USAGE: BUZZER TEST | BEEP <freq_hz> [ms] | OFF\n");
         }
 #endif /* BUZZER_ENABLE && BLE_ALLOW_BUZZER */
+#if AUDIO_ENABLE && BLE_ALLOW_AUDIO
+    } else if (!strcmp(line, "AUDIO")) {
+        char *sub = args ? args : (char *)"STATUS";
+        char *val = strchr(sub, ' ');
+        if (val) { *val++ = '\0'; while (*val == ' ') val++; }
+        for (char *c = sub; *c; c++) *c = (char)toupper((unsigned char)*c);
+        /* A refused TX remembers itself so "AUDIO OVERRIDE ON" can replay it. */
+        static char reg_pending[96];
+#define AUDIO_TX_FAIL(cmdtext) do { \
+            if (!strncmp(audio_err, "REG ", 4)) { \
+                snprintf(reg_pending, sizeof(reg_pending), "%s", (cmdtext)); \
+                pager_ble_printf("ERR AUDIO REG %s | %s (AUDIO OVERRIDE ON = TX ANYWAY)\n", audio_err + 4, reg_pending); \
+            } else pager_ble_printf("ERR AUDIO %s\n", audio_err); \
+        } while (0)
+        if (!strcmp(sub, "OVERRIDE")) {
+            if (val && !strcasecmp(val, "OFF")) {
+                audio_override = false; reg_pending[0] = '\0';
+                pager_ble_send("OK AUDIO OVERRIDE OFF\n");
+            } else if (val && !strcasecmp(val, "ON")) {
+                audio_override = true;
+                pager_ble_send("OK AUDIO OVERRIDE ON (SRD warnings ignored until OFF/reboot)\n");
+                if (reg_pending[0]) {
+                    char replay[104];
+                    snprintf(replay, sizeof(replay), "AUDIO %s", reg_pending);
+                    reg_pending[0] = '\0';
+                    ble_handle_command(replay);
+                }
+            } else {
+                pager_ble_printf("AUDIO OVERRIDE %s\n", audio_override ? "ON" : "OFF");
+            }
+            return;
+        }
+        if (!strcmp(sub, "STATUS")) {
+            pager_ble_printf("HEAP free=%u largest=%u min=%u\n", (unsigned)esp_get_free_heap_size(),
+                             (unsigned)heap_caps_get_largest_free_block(MALLOC_CAP_8BIT),
+                             (unsigned)esp_get_minimum_free_heap_size());
+            {
+                const char *rv = audio_reg_problem(audio_cfg.freq_hz, audio_cfg.power, true);
+                const char *rm = audio_reg_problem(audio_cfg.freq_hz, audio_cfg.power, false);
+                pager_ble_printf("AUDIO SRD VOICE=%s MUSIC=%s OVERRIDE=%s\n", rv ? rv : "OK",
+                                 rm ? rm : "OK", audio_override ? "ON" : "OFF");
+            }
+            pager_ble_printf("AUDIO %s %s FREQ=%lu DEV=%lu PWR=%s CTCSS=%lu.%lu\n",
+                             pager_audio_active() ? "ON" : "OFF", pager_audio_status(),
+                             (unsigned long)audio_cfg.freq_hz, (unsigned long)audio_cfg.deviation_hz,
+                             pager_audio_power_name(audio_cfg.power),
+                             (unsigned long)(audio_cfg.ctcss_dhz / 10U), (unsigned long)(audio_cfg.ctcss_dhz % 10U));
+        } else if (!strcmp(sub, "STOP")) {
+            audio_stop_all();
+            pager_ble_send("OK AUDIO STOP\n");
+        } else if (!strcmp(sub, "UPLOAD")) {
+            char name[48]; unsigned long size = 0;
+            if (!val || sscanf(val, "%47s %lu", name, &size) != 2 || !size || strchr(name, '/')) {
+                pager_ble_send("ERR USAGE: AUDIO UPLOAD <name> <bytes>\n"); return;
+            }
+            if (upload_fp) { pager_ble_send("ERR UPLOAD IN PROGRESS\n"); return; }
+            size_t total = 0, used = 0;
+            if (esp_spiffs_info(NULL, &total, &used) == ESP_OK && size + 8192U > total - used) {
+                pager_ble_printf("ERR NO SPACE (%lu free)\n", (unsigned long)(total - used)); return;
+            }
+            char path[72];
+            snprintf(path, sizeof(path), "/spiffs/%s", name);
+            upload_ring = malloc(UPLOAD_RING_SIZE);
+            upload_fp = upload_ring ? fopen(path, "wb") : NULL;
+            if (!upload_fp) { free(upload_ring); upload_ring = NULL; pager_ble_send("ERR UPLOAD OPEN\n"); return; }
+            strlcpy(upload_name, name, sizeof(upload_name));
+            upload_wr = upload_rd = 0; upload_overflow = false;
+            upload_left = (uint32_t)size; upload_done = upload_acked = 0;
+            pager_ble_printf("OK UPLOAD READY %s %lu WINDOW %u\n", name, size, UPLOAD_RING_SIZE / 2U);
+        } else if (!strcmp(sub, "UPLOAD_ABORT")) {
+            if (upload_fp) upload_finish("ERR UPLOAD ABORTED");
+        } else if (!strcmp(sub, "TUNES")) {
+            for (unsigned i = 0; i < pager_audio_tune_count(); i++)
+                pager_ble_printf("TUNE %u %s\n", i, pager_audio_tune_name(i));
+        } else if (!strcmp(sub, "TONE")) {
+            uint32_t hz = 1000U;
+            if (val && *val && !parse_u32(val, 4000U, &hz)) { pager_ble_send("ERR USAGE: AUDIO TONE <hz 0-4000>\n"); return; }
+            if (!audio_ensure_tx(false)) {
+                char c[24]; snprintf(c, sizeof(c), "TONE %lu", (unsigned long)hz); AUDIO_TX_FAIL(c); return;
+            }
+            pager_audio_tone(hz);
+            pager_ble_printf("OK AUDIO TONE %lu\n", (unsigned long)hz);
+        } else if (!strcmp(sub, "PLAY")) {
+            if (!val || !*val) { pager_ble_send("ERR USAGE: AUDIO PLAY <tune#|name|file|rtttl>\n"); return; }
+            audio_err[0] = '\0';
+            char pc[88]; snprintf(pc, sizeof(pc), "PLAY %s", val);
+            if (audio_play(val)) pager_ble_send("OK AUDIO PLAY\n");
+            else if (!strncmp(audio_err, "REG ", 4)) AUDIO_TX_FAIL(pc);
+            else pager_ble_printf("ERR AUDIO PLAY %s\n", audio_err[0] ? audio_err : "UNKNOWN TUNE OR BAD FILE");
+        } else if (!strcmp(sub, "STREAM")) {
+            /* "AUDIO STREAM VOICE" = mic / walkie; plain STREAM = a song. */
+            bool voice = val && !strcasecmp(val, "VOICE");
+            if (!audio_ensure_tx(voice)) { AUDIO_TX_FAIL(voice ? "STREAM VOICE" : "STREAM"); return; }
+            pager_audio_stream_begin();
+            pager_ble_send("OK AUDIO STREAM IMA4 8000\n");
+        } else if (!strcmp(sub, "RX")) {
+            float mhz = 0.0f;
+            uint32_t hz = val && *val && sscanf(val, "%f", &mhz) == 1 && mhz > 280.0f
+                ? (uint32_t)(mhz * 1000000.0f + 0.5f) : audio_cfg.freq_hz;
+            if (audio_start_rx(hz))
+                pager_ble_printf("OK AUDIO RX %lu BITS %u\n", (unsigned long)hz, PAGER_AUDIO_RX_RATE);
+            else
+                pager_ble_printf("ERR AUDIO %s\n", audio_err);
+        } else if (!strcmp(sub, "FREQ")) {
+            float mhz = 0.0f;
+            if (!val || sscanf(val, "%f", &mhz) != 1 || mhz < 280.0f || mhz > 960.0f) {
+                pager_ble_send("ERR USAGE: AUDIO FREQ <MHz>\n"); return;
+            }
+            audio_cfg.freq_hz = (uint32_t)(mhz * 1000000.0f + 0.5f);
+            pager_ble_printf("OK AUDIO FREQ %lu (applies on next start)\n", (unsigned long)audio_cfg.freq_hz);
+        } else if (!strcmp(sub, "DEV")) {
+            uint32_t hz;
+            if (!val || !parse_u32(val, 20000U, &hz) || hz < 1600U) { pager_ble_send("ERR USAGE: AUDIO DEV <1600-20000 Hz>\n"); return; }
+            audio_cfg.deviation_hz = hz;
+            pager_ble_printf("OK AUDIO DEV %lu\n", (unsigned long)hz);
+        } else if (!strcmp(sub, "PWR")) {
+            unsigned p = PAGER_AUDIO_PWR_COUNT;
+            for (unsigned i = 0; val && i < PAGER_AUDIO_PWR_COUNT; i++)
+                if (!strcasecmp(val, pager_audio_power_name((pager_audio_power_t)i))) p = i;
+            if (p == PAGER_AUDIO_PWR_COUNT) { pager_ble_send("ERR USAGE: AUDIO PWR LOW|MID|HIGH\n"); return; }
+            audio_cfg.power = (pager_audio_power_t)p;
+            pager_ble_printf("OK AUDIO PWR %s (applies on next start)\n", pager_audio_power_name(audio_cfg.power));
+        } else if (!strcmp(sub, "CTCSS")) {
+            float hz = 0.0f;
+            if (val && !strcasecmp(val, "OFF")) hz = 0.0f;
+            else if (!val || sscanf(val, "%f", &hz) != 1 || hz < 60.0f || hz > 260.0f) {
+                pager_ble_send("ERR USAGE: AUDIO CTCSS <67.0-254.1>|OFF\n"); return;
+            }
+            audio_cfg.ctcss_dhz = (uint32_t)(hz * 10.0f + 0.5f);
+            pager_ble_send("OK AUDIO CTCSS (applies on next start)\n");
+        } else {
+            pager_ble_send("ERR USAGE: AUDIO STATUS|STOP|TUNES|TONE [hz]|PLAY <x>|STREAM [VOICE]|RX [MHz]|FREQ|DEV|PWR|CTCSS|OVERRIDE ON|OFF\n");
+        }
+#undef AUDIO_TX_FAIL
+#endif /* AUDIO_ENABLE && BLE_ALLOW_AUDIO */
     } else if (!strcmp(line, "SLEEP")) {
         if (args && !strcasecmp(args, "ON")) {
             light_sleep_enabled = true;
@@ -5264,10 +5821,10 @@ static void ble_handle_command(char *line)
             if (!r) { pager_ble_send("ERR NOT FOUND\n"); }
             else if (radio_tool_busy()) { pager_ble_send("ERR RF TOOL BUSY\n"); }
             else {
-                static uint16_t rw[RF_PRINCETON_MAX_REPEATS * 70U];
+                uint16_t *rw = rf_tx_scratch;
                 size_t rcnt = pager_rfcode_encode(r->proto, r->code, r->pulse_us,
                                                    r->repeats, rw,
-                                                   sizeof(rw)/sizeof(rw[0]));
+                                                   RF_TX_SCRATCH_LEN);
                 if (!rcnt) { pager_ble_send("ERR ENCODE FAILED\n"); }
                 else {
                     pager_ble_printf("%s\n", secs ? "SENDING (REPEAT)" : "SENDING");
@@ -5374,6 +5931,17 @@ static void serial_console_service(void)
 void app_main(void)
 {
     ESP_LOGI(TAG, "ESP32-H2 POCSAG pager receiver");
+    /* The USB-Serial/JTAG console only *receives* once its driver is
+     * installed and the VFS is switched to it; the default driver-less mode
+     * is output-only, which silently broke the serial command console and
+     * the rfcat bridge. */
+    {
+        usb_serial_jtag_driver_config_t usj = USB_SERIAL_JTAG_DRIVER_CONFIG_DEFAULT();
+        usj.rx_buffer_size = 1024;
+        usj.tx_buffer_size = 1024;
+        if (usb_serial_jtag_driver_install(&usj) == ESP_OK)
+            usb_serial_jtag_vfs_use_driver();
+    }
     /* Non-blocking so serial_console_service()'s poll-every-loop read()
      * never stalls the main loop waiting for a byte that isn't coming. */
     {
@@ -5438,6 +6006,9 @@ void app_main(void)
 
     start_sampler();
 
+#if AUDIO_ENABLE
+    pager_ble_set_audio_sink(ble_audio_sink);
+#endif
     if (ble_enabled && pager_ble_start() != ESP_OK)
         ble_enabled = false;
 
@@ -5500,6 +6071,13 @@ void app_main(void)
 #endif
 #if BUZZER_ENABLE
         pager_buzzer_tick();
+#endif
+#if AUDIO_ENABLE
+        upload_service();
+        if (pager_audio_active() && !pager_audio_service()) {
+            rf_raw_end();                    /* tune/file finished or time limit */
+            pager_ble_printf("AUDIO END %s\n", pager_audio_status());
+        }
 #endif
 #if RF_RAW_ENABLE
         if (rf_stream_active) {

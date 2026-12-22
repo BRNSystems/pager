@@ -7,11 +7,13 @@ import android.text.InputType
 import android.view.View
 import android.view.ViewGroup
 import android.widget.AdapterView
+import android.widget.Button
 import android.widget.EditText
 import android.widget.FrameLayout
 import android.widget.LinearLayout
 import android.widget.ScrollView
 import android.widget.TextView
+import androidx.core.content.ContextCompat
 
 /**
  * Builds the per-tab panel views. Extension functions on MainActivity so
@@ -41,6 +43,252 @@ internal fun MainActivity.panel(block: LinearLayout.() -> Unit): View {
 }
 
 internal val CC_PRESET_NAMES = arrayOf("OOK650","OOK270","FSK9K6","FSK2K4","GFSK9K9","POCSAG")
+
+// ── Radio bar: frequency + mode, pinned under the status bar ──────────
+@SuppressLint("SetTextI18n")
+internal fun MainActivity.buildRadioBar(): View {
+    val bar = LinearLayout(this).apply {
+        orientation = LinearLayout.VERTICAL
+        setPadding(dp(10), dp(4), dp(10), dp(6))
+        setBackgroundColor(Color.parseColor("#11161d"))
+    }
+    val FREQ_LABELS = arrayOf("433.92 MHz","433.50 MHz","315.00 MHz","868.35 MHz","915.00 MHz","Custom…")
+    freqSpinner = spin(FREQ_LABELS)
+    freqCustomField = field("MHz", InputType.TYPE_CLASS_NUMBER or InputType.TYPE_NUMBER_FLAG_DECIMAL)
+        .apply { visibility = View.GONE }
+    freqSpinner.onItemSelectedListener = object : AdapterView.OnItemSelectedListener {
+        override fun onItemSelected(p: AdapterView<*>?, v: View?, pos: Int, id: Long) {
+            freqCustomField.visibility = if (pos == FREQ_LABELS.lastIndex) View.VISIBLE else View.GONE
+        }
+        override fun onNothingSelected(p: AdapterView<*>?) {}
+    }
+    val CC_LABELS = arrayOf("OOK 650k", "OOK 270k", "FSK 9.6k", "FSK 2.4k", "GFSK 9.99k", "POCSAG")
+    presetSpinner = spin(CC_LABELS).apply { setSelection(CC_PRESET_NAMES.lastIndex) }
+    bar.addView(hrow(
+        freqSpinner wt 1.3f,
+        presetSpinner wt 1.2f,
+        primaryBtn("Tune") {
+            val f = freqMhz()
+            if (f.isNotEmpty()) send("FREQ $f")
+            send("RFPRESET ${CC_PRESET_NAMES[presetSpinner.selectedItemPosition]}")
+        } wt 0.7f
+    ))
+    bar.addView(freqCustomField)
+    return bar
+}
+
+// ── Music mode (NFM audio out of the CC1101) ──────────────────────────
+@SuppressLint("SetTextI18n")
+internal fun MainActivity.buildMusicPanel() = panel {
+    fun note(t: String, color: String = "#8b949e") = TextView(this@buildMusicPanel).apply {
+        text = t; setTextColor(Color.parseColor(color)); textSize = 11f
+        setPadding(dp(8), dp(2), dp(8), dp(6))
+    }
+    addView(sectionLabel("Music Mode"))
+    addView(note("The pager becomes a tiny narrow-FM transmitter. Listen on any 70 cm " +
+        "handheld (NFM) or an SDR tuned to the same frequency — not a car FM radio, " +
+        "the CC1101 can't reach 88–108 MHz.\n" +
+        "SK/EU SRD (VPR-02/2022): voice/walkie OK on 434.040–434.790 MHz at ≤10 mW " +
+        "(HIGH) or 869.7–870 MHz at ≤5 mW (MID); below 434.040 only 1 mW (MID). " +
+        "Music/songs/tones are excluded in all SRD bands, so keep those LOW, for bench tests only.", "#e3b341"))
+
+    val mFreq = field("MHz", InputType.TYPE_CLASS_NUMBER or InputType.TYPE_NUMBER_FLAG_DECIMAL).apply { setText("434.500") }
+    val pwrSpin = spin(arrayOf("LOW −20 dBm", "MID 0 dBm · 1 mW", "HIGH +10 dBm · 10 mW"))
+    val devSpin = spin(arrayOf("12.5 kHz NFM", "25 kHz wide"))
+    val ctcssF = field("CTCSS Hz (opt.)", InputType.TYPE_CLASS_NUMBER or InputType.TYPE_NUMBER_FLAG_DECIMAL)
+    addView(hrow(chip("MHz"), mFreq wt 1f, pwrSpin wt 1.2f))
+    addView(hrow(devSpin wt 1f, ctcssF wt 1f))
+    addView(hrow(btn("SRD check") { send("AUDIO STATUS") } wt 1f,
+        btn("Override off") { send("AUDIO OVERRIDE OFF") } wt 1f))
+    addView(hrow(primaryBtn("Apply") {
+        val f = mFreq.str(); if (f.isNotEmpty()) send("AUDIO FREQ $f")
+        send("AUDIO PWR ${arrayOf("LOW", "MID", "HIGH")[pwrSpin.selectedItemPosition]}")
+        send("AUDIO DEV ${if (devSpin.selectedItemPosition == 0) 2500 else 5000}")
+        send("AUDIO CTCSS ${ctcssF.str().ifEmpty { "OFF" }}")
+    } wt 1f, btn("Status", "AUDIO STATUS") wt 1f, btn("Stop all") {
+        CompanionService.audio(this@buildMusicPanel, "stop")
+    } wt 1f))
+
+    addView(divider())
+    addView(sectionLabel("Play from the pager"))
+    val tunes = arrayOf("Scale", "Ode to Joy", "Twinkle", "Für Elise", "Greensleeves", "Can-Can")
+    val tuneSpin = spin(tunes)
+    addView(hrow(tuneSpin wt 2f, primaryBtn("Play") { send("AUDIO PLAY ${tuneSpin.selectedItemPosition}") } wt 1f))
+    val toneF = field("Hz", InputType.TYPE_CLASS_NUMBER).apply { setText("1000") }
+    val fileF = field("file on pager (.wav/.rtttl)", InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_FLAG_NO_SUGGESTIONS)
+    addView(hrow(chip("Tone"), toneF wt 1f, btn("Tone") { send("AUDIO TONE ${toneF.str().ifEmpty { "1000" }}") } wt 1f,
+        btn("Stop", "AUDIO STOP") wt 1f))
+    addView(hrow(fileF wt 2f, btn("Play file") {
+        val n = fileF.str(); if (n.isEmpty()) log("Enter a file name") else send("AUDIO PLAY $n")
+    } wt 1f))
+
+    addView(divider())
+    addView(sectionLabel("Stream from the phone"))
+    addView(note("Live over Bluetooth as 8 kHz IMA-ADPCM (32 kbit/s). Any song format " +
+        "Android can decode works (mp3, aac, ogg, flac…)."))
+    addView(hrow(
+        primaryBtn("Mic (talk)") {
+            if (ContextCompat.checkSelfPermission(this@buildMusicPanel, android.Manifest.permission.RECORD_AUDIO)
+                == android.content.pm.PackageManager.PERMISSION_GRANTED)
+                CompanionService.audio(this@buildMusicPanel, "mic")
+            else micPermLauncher.launch(android.Manifest.permission.RECORD_AUDIO)
+        } wt 1f,
+        primaryBtn("Stream song…") { pickAudioForUpload = false; pickAudio.launch(arrayOf("audio/*")) } wt 1f,
+        btn("Stop") { CompanionService.audio(this@buildMusicPanel, "stop") } wt 1f
+    ))
+
+    addView(divider())
+    addView(sectionLabel("Walkie-talkie"))
+    addView(note("Talk to any NFM handheld on the music frequency. Idle = listening " +
+        "(phone speaker); hold the button to transmit your voice."))
+    val walkieRec = android.widget.CheckBox(this@buildMusicPanel).apply {
+        text = "Record both directions"; setTextColor(Color.parseColor("#c9d1d9")); textSize = 12f
+    }
+    var walkieOn = false
+    val ptt = Button(this@buildMusicPanel).apply {
+        text = "HOLD TO TALK"; textSize = 16f; isEnabled = false
+        background = roundRect(Color.parseColor("#3d1515"), dp(10))
+        setTextColor(Color.parseColor("#f85149"))
+        layoutParams = LinearLayout.LayoutParams(MATCH, dp(88)).also { it.topMargin = dp(6) }
+        setOnTouchListener { v, ev ->
+            when (ev.actionMasked) {
+                android.view.MotionEvent.ACTION_DOWN -> {
+                    if (!walkieOn) { log("Turn walkie mode on first"); return@setOnTouchListener true }
+                    background = roundRect(Color.parseColor("#f85149"), dp(10)); setTextColor(Color.WHITE)
+                    text = "ON AIR — release to listen"
+                    v.performHapticFeedback(android.view.HapticFeedbackConstants.VIRTUAL_KEY)
+                    CompanionService.audio(this@buildMusicPanel, "ptt_down")
+                }
+                android.view.MotionEvent.ACTION_UP, android.view.MotionEvent.ACTION_CANCEL -> {
+                    background = roundRect(Color.parseColor("#3d1515"), dp(10))
+                    setTextColor(Color.parseColor("#f85149")); text = "HOLD TO TALK"
+                    if (walkieOn) CompanionService.audio(this@buildMusicPanel, "ptt_up")
+                    v.performClick()
+                }
+            }
+            true
+        }
+    }
+    actionButtons.add(ptt)
+    val walkieBtn = btn("Walkie: OFF") { }
+    walkieBtn.setOnClickListener {
+        if (!walkieOn && ContextCompat.checkSelfPermission(this@buildMusicPanel, android.Manifest.permission.RECORD_AUDIO)
+            != android.content.pm.PackageManager.PERMISSION_GRANTED) {
+            micPermLauncher.launch(android.Manifest.permission.RECORD_AUDIO); return@setOnClickListener
+        }
+        walkieOn = !walkieOn
+        walkieBtn.text = if (walkieOn) "Walkie: ON (listening)" else "Walkie: OFF"
+        CompanionService.audio(this@buildMusicPanel, if (walkieOn) "walkie_on" else "walkie_off",
+            record = walkieRec.isChecked)
+    }
+    addView(hrow(walkieBtn wt 1f, walkieRec wt 1f))
+    addView(ptt)
+
+    addView(divider())
+    addView(sectionLabel("Phone recordings"))
+    addView(note("WAVs recorded on the phone (mic, RX, walkie). ▶ plays on the phone, " +
+        "TX streams it over the air, Up stores it on the pager."))
+    var recording = false
+    val recBtn = btn("● Record mic") { }
+    recBtn.setOnClickListener {
+        if (!recording && ContextCompat.checkSelfPermission(this@buildMusicPanel, android.Manifest.permission.RECORD_AUDIO)
+            != android.content.pm.PackageManager.PERMISSION_GRANTED) {
+            micPermLauncher.launch(android.Manifest.permission.RECORD_AUDIO); return@setOnClickListener
+        }
+        recording = !recording
+        recBtn.text = if (recording) "■ Stop recording" else "● Record mic"
+        CompanionService.audio(this@buildMusicPanel, if (recording) "rec_mic" else "rec_stop")
+        if (!recording) recList.postDelayed({ refreshRecordings() }, 600)
+    }
+    addView(hrow(recBtn wt 1f, btn("Refresh list") { refreshRecordings() } wt 1f))
+    recList = LinearLayout(this@buildMusicPanel).apply { orientation = LinearLayout.VERTICAL }
+    addView(recList)
+
+    addView(divider())
+    addView(sectionLabel("Store songs on the pager"))
+    addView(note("Converts to 8 kHz ADPCM .wav (~4 KB/s ≈ 10 min in the 2.6 MB flash) " +
+        "and uploads it. Then it plays from the device menu (MUSIC / file browser) " +
+        "with no phone."))
+    addView(hrow(
+        primaryBtn("Convert + upload…") { pickAudioForUpload = true; pickAudio.launch(arrayOf("audio/*")) } wt 1f,
+        btn("Pager files") { refreshFiles() } wt 1f
+    ))
+    musicFiles = LinearLayout(this@buildMusicPanel).apply { orientation = LinearLayout.VERTICAL }
+    addView(musicFiles)
+
+    addView(divider())
+    addView(sectionLabel("Listen (RX, experimental)"))
+    addView(note("Plays what the CC1101 hears on the music frequency through the phone. " +
+        "It's the FSK slicer output — clipped audio: strong NFM voice is understandable, " +
+        "music sounds distorted. No analog discriminator on this chip."))
+    addView(hrow(
+        primaryBtn("Listen") { CompanionService.audio(this@buildMusicPanel, "rx") } wt 1f,
+        btn("Listen + rec") { CompanionService.audio(this@buildMusicPanel, "rx", record = true) } wt 1f,
+        btn("Stop") {
+            CompanionService.audio(this@buildMusicPanel, "rxstop")
+            recList.postDelayed({ refreshRecordings() }, 600)
+        } wt 1f
+    ))
+    post { refreshRecordings() }
+}
+
+/** Small row: label + compact buttons, used by the Music lists. */
+internal fun MainActivity.actionRow(label: String, vararg buttons: Pair<String, () -> Unit>): LinearLayout {
+    val row = LinearLayout(this).apply {
+        orientation = LinearLayout.HORIZONTAL
+        setPadding(dp(8), dp(4), dp(8), dp(4)); background = cardBg()
+        layoutParams = LinearLayout.LayoutParams(MATCH, ViewGroup.LayoutParams.WRAP_CONTENT).also { it.topMargin = dp(2) }
+        gravity = android.view.Gravity.CENTER_VERTICAL
+    }
+    row.addView(TextView(this).apply {
+        text = label; setTextColor(Color.parseColor("#c9d1d9")); typeface = Typeface.MONOSPACE; textSize = 11f
+        layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
+    })
+    for ((t, fn) in buttons) row.addView(Button(this).apply {
+        text = t; textSize = 10f; setPadding(dp(6), 0, dp(6), 0); minWidth = 0; minimumWidth = 0
+        background = roundRect(Color.parseColor("#21262d"), dp(5)); setTextColor(Color.parseColor("#c9d1d9"))
+        layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, dp(32)).also { it.marginStart = dp(4) }
+        setOnClickListener { fn() }
+    })
+    return row
+}
+
+private var phonePlayer: android.media.MediaPlayer? = null
+
+internal fun MainActivity.refreshRecordings() {
+    recList.removeAllViews()
+    val files = recordingsDir(this).listFiles { f -> f.name.endsWith(".wav") }?.sortedByDescending { it.lastModified() }.orEmpty()
+    if (files.isEmpty()) { recList.addView(actionRow("No recordings yet")); return }
+    for (f in files) {
+        val uri = android.net.Uri.fromFile(f)
+        lateinit var row: LinearLayout
+        row = actionRow("${f.name.removeSuffix(".wav")}  ${f.length() / 1024}K",
+            "▶" to {
+                phonePlayer?.release()
+                phonePlayer = android.media.MediaPlayer().apply {
+                    setDataSource(f.absolutePath); prepare(); start()
+                    setOnCompletionListener { it.release(); if (phonePlayer === it) phonePlayer = null }
+                }
+            },
+            "■" to { phonePlayer?.release(); phonePlayer = null },
+            "TX" to { CompanionService.audio(this, "file", uri) },
+            "Up" to {
+                val n = f.name.removeSuffix(".wav").replace(Regex("[^A-Za-z0-9_-]"), "_").takeLast(24)
+                CompanionService.audio(this, "upload", uri, "$n.wav")
+            },
+            "Del" to { f.delete(); recList.removeView(row) })
+        recList.addView(row)
+    }
+}
+
+internal fun MainActivity.addMusicFileRow(name: String) = runOnUiThread {
+    lateinit var row: LinearLayout
+    row = actionRow(name,
+        "Play" to { send("AUDIO PLAY $name") },
+        "Stop" to { send("AUDIO STOP") },
+        "Del" to { send("RFRM $name"); musicFiles.removeView(row) })
+    musicFiles.addView(row)
+}
 
 // ── Log / CLI ──────────────────────────────────────────────────────────
 internal fun MainActivity.buildLogPanel(): View {
@@ -172,23 +420,8 @@ internal fun MainActivity.buildSubGhzPanel() = panel {
     }
     addView(sgzInfo)
 
-    // Frequency picker (local to SubGHz panel)
-    val FREQS = arrayOf("433.92","315.00","868.35","915.00","Custom…")
-    val freqSpin = spin(FREQS)
-    val freqCustom = field("MHz", InputType.TYPE_CLASS_NUMBER or InputType.TYPE_NUMBER_FLAG_DECIMAL)
-        .apply { visibility = View.GONE }
-    freqSpin.onItemSelectedListener = object : AdapterView.OnItemSelectedListener {
-        override fun onItemSelected(p: AdapterView<*>?, v: View?, pos: Int, id: Long) {
-            freqCustom.visibility = if (pos == FREQS.lastIndex) View.VISIBLE else View.GONE
-        }
-        override fun onNothingSelected(p: AdapterView<*>?) {}
-    }
-    addView(hrow(chip("Freq"), freqSpin wt 2f, freqCustom wt 1f))
-
-    fun sgzFreq(): String {
-        val sel = freqSpin.selectedItem as String
-        return if (sel == "Custom…") freqCustom.str() else sel
-    }
+    // Frequency comes from the radio bar at the top (shared by every tab).
+    fun sgzFreq(): String = freqMhz()
 
     addView(hrow(
         primaryBtn("Read signal") {
@@ -278,21 +511,6 @@ internal fun MainActivity.buildSubGhzPanel() = panel {
 // ── RF Capture / Fixed-code / Logger ──────────────────────────────────
 @SuppressLint("SetTextI18n")
 internal fun MainActivity.buildCapturePanel() = panel {
-    addView(sectionLabel("Frequency"))
-    val FREQ_LABELS = arrayOf("433.92 MHz","315.00 MHz","868.35 MHz","915.00 MHz","868.00 MHz","Custom…")
-    freqSpinner = spin(FREQ_LABELS)
-    freqCustomField = field("MHz", InputType.TYPE_CLASS_NUMBER or InputType.TYPE_NUMBER_FLAG_DECIMAL)
-        .apply { visibility = View.GONE }
-    freqSpinner.onItemSelectedListener = object : AdapterView.OnItemSelectedListener {
-        override fun onItemSelected(p: AdapterView<*>?, v: View?, pos: Int, id: Long) {
-            freqCustomField.visibility = if (pos == FREQ_LABELS.lastIndex) View.VISIBLE else View.GONE
-        }
-        override fun onNothingSelected(p: AdapterView<*>?) {}
-    }
-    addView(hrow(freqSpinner wt 3f, btn("Set freq") { send("FREQ ${freqMhz()}") } wt 1f))
-    addView(freqCustomField)
-
-    addView(divider())
     addView(sectionLabel("RF Raw Capture"))
     val CAP_LABELS = arrayOf("0.5 s","1 s","2 s","5 s","10 s","30 s")
     val CAP_MS     = arrayOf("500","1000","2000","5000","10000","30000")
@@ -406,24 +624,6 @@ internal fun MainActivity.buildToolsPanel() = panel {
     }
     addView(faChart)
 
-    addView(divider())
-    addView(sectionLabel("CC1101 Modulation Preset"))
-    val CC_LABELS = arrayOf(
-        "OOK 650 kHz  – 433 MHz remotes",
-        "OOK 270 kHz  – narrow OOK",
-        "2-FSK 9.6 kbps – digital",
-        "2-FSK 2.4 kbps – slow serial",
-        "GFSK 9.99 kbps – weather sensors",
-        "POCSAG         – pager receive mode"
-    )
-    val CC_NAMES = CC_PRESET_NAMES
-    val presetSpin = spin(CC_LABELS)
-    presetSpinner = presetSpin
-    addView(presetSpin)
-    addView(hrow(
-        primaryBtn("Apply preset") { send("RFPRESET ${CC_NAMES[presetSpin.selectedItemPosition]}") } wt 1f,
-        btn("List presets", "RFPRESET") wt 1f
-    ))
 
     addView(divider())
     addView(sectionLabel("Device Files (.sub / .ook)"))

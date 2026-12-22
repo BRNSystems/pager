@@ -3,6 +3,41 @@
 Notable behaviour changes. Hardware/MCU/radio sourcing research lives in
 `docs/HARDWARE_RESEARCH.md`.
 
+## Music mode, walkie-talkie, streamlined UI
+
+### Firmware
+- **Music mode** (`main/pager_audio.c`): NFM audio out of the CC1101 via
+  sigma-delta-driven async 2-FSK. Sources: test tone, six public-domain
+  RTTTL tunes, `.rtttl` / `.wav` (PCM or IMA-ADPCM) / `.u8` files, and a
+  live IMA-ADPCM stream from the phone. Adds CTCSS, 3 power levels, a
+  deviation setting and a 900 s TX cap. `AUDIO …` command set.
+- **Experimental audio RX:** the CC1101 slicer output sampled at 16 kHz is
+  streamed to the phone (clipped audio).
+- **BLE:** two binary characteristics (`…0004` audio-in, `…0005`
+  audio-out) and a windowed **binary file upload** (`AUDIO UPLOAD`).
+- **OLED menu reordered:** LIVE / RF TOOLS / MODE / FREQ / MUSIC first.
+  Modulation mode can be changed straight from the main menu, the cursor
+  is remembered, and RF TOOLS opens on mode select with a freq/preset
+  header. New MUSIC screen. The file browser plays audio files.
+- Audio buffers (~7 KB) are heap-allocated only while audio is active,
+  because static DRAM was full.
+
+### Android app
+- **Radio bar** (frequency + mode + Tune) pinned under the status bar on
+  every tab. It replaces the separate pickers buried in Capture, SubGHz
+  and Tools.
+- Tabs reordered: Pager · SubGHz · Capture · **Music** · Tools · Log.
+- **Music tab:**
+  - settings, tunes/tone/file playback on the pager
+  - live streaming of the mic or any song (MediaCodec → 8 kHz ADPCM)
+  - convert + upload songs to the pager's flash
+  - **walkie-talkie** with hold-to-talk and optional two-way recording
+  - phone recordings manager (▶ / TX / upload / delete)
+  - RX listen + record
+
+### Docs
+- New `docs/AUDIO.md`, `docs/PROTOCOLS.md`, `docs/RF_STREAMING_SPEC.md`.
+
 ## Intuitiveness, menu parity, RSSI & QoL pass
 
 ### Firmware (`main/main.c`)

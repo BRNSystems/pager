@@ -464,6 +464,32 @@
 #define BLE_ALLOW_BUZZER         1        /* allow BUZZER TEST/BEEP/OFF */
 #endif
 
+/* ------------------------- Music mode (NFM audio TX) ------------------ */
+/*
+ * pager_audio.c: narrow-band FM audio out of the CC1101 (tones, RTTTL
+ * melodies, WAV/IMA-ADPCM files, live ADPCM stream from the phone) plus an
+ * experimental clipped-audio RX stream. Listen on a 70 cm NFM handheld or
+ * an SDR. See docs/AUDIO.md for the legal side: in most of Europe voice on
+ * 433.05-434.79 MHz SRD is restricted, so LOW power (~-20 dBm, a few metres
+ * to a few tens of metres) is the default, and anything more needs an
+ * amateur licence (430-440 MHz) or a band where it is allowed.
+ */
+#ifndef AUDIO_ENABLE
+#define AUDIO_ENABLE             1
+#endif
+#ifndef AUDIO_DEFAULT_FREQ_HZ
+#define AUDIO_DEFAULT_FREQ_HZ    434500000UL /* LPD ch58: SRD 434.04-434.79, voice OK at <=10 mW */
+#endif
+#ifndef AUDIO_DEFAULT_DEV_HZ
+#define AUDIO_DEFAULT_DEV_HZ     2500U      /* 12.5 kHz NFM; 5000 = wide (25 kHz) */
+#endif
+#ifndef AUDIO_MAX_S
+#define AUDIO_MAX_S              900U       /* hard auto-stop per session */
+#endif
+#ifndef BLE_ALLOW_AUDIO
+#define BLE_ALLOW_AUDIO          1
+#endif
+
 /* ------------------------- RF test-signal generator -------------------- */
 /*
  * RFTESTSIG: short, bounded reference waveforms (a steady tone, a swept

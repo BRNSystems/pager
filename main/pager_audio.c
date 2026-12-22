@@ -1,0 +1,741 @@
+/* NFM "music mode" over the CC1101 -- see pager_audio.h for the theory. */
+#include "pager_audio.h"
+
+#if AUDIO_ENABLE
+
+#include <ctype.h>
+#include <math.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <strings.h>
+
+#include "driver/gptimer.h"
+#include "driver/sdm.h"
+#include "esp_log.h"
+#include "esp_timer.h"
+#include "freertos/FreeRTOS.h"
+#include "freertos/task.h"
+#include "pager_cc1101.h"
+#include "pager_ble.h"
+
+static const char *TAG = "audio";
+
+#define AUDIO_SDM_RATE_HZ   500000U   /* PDM bit rate on GDO0 */
+#define AUDIO_DRATE_BAUD    250000U   /* CC1101 samples GDO0 at 8x this */
+#define AUDIO_RING_SIZE     4096U     /* PCM ring, power of two */
+#define AUDIO_RING_MASK     (AUDIO_RING_SIZE - 1U)
+#define AUDIO_TONE_AMP      110       /* of 127: leaves headroom for CTCSS */
+#define AUDIO_MAX_NOTES     256U
+
+/* PATABLE entries for 433 MHz (TI DN013); close enough at 315/868 too. */
+static const uint8_t k_pa_values[PAGER_AUDIO_PWR_COUNT] = { 0x0E, 0x60, 0xC0 };
+static const char *const k_pa_names[PAGER_AUDIO_PWR_COUNT] = { "LOW", "MID", "HIGH" };
+
+typedef enum { SRC_SILENT, SRC_TONE, SRC_MELODY, SRC_PCM, SRC_STREAM, SRC_RX } audio_src_t;
+
+/* ---- ISR-shared state ---- */
+static int8_t s_sine[64];
+static volatile audio_src_t s_src;
+static volatile uint32_t s_phase, s_step;
+static volatile uint32_t s_ctcss_phase, s_ctcss_step;
+static int8_t *s_ring;                    /* heap, only while active */
+static volatile uint32_t s_wr, s_rd;
+static sdm_channel_handle_t s_sdm;
+static volatile bool s_buffering;           /* stream: wait for prefill */
+static gpio_num_t s_isr_gpio;
+static uint8_t *s_rx_ring;                  /* RX: packed 1-bit samples (aliases s_ring) */
+#define AUDIO_RX_RING_SIZE 1024U
+static volatile uint32_t s_rx_wr, s_rx_rd;
+static uint32_t s_rx_acc, s_rx_bits;
+static volatile uint32_t s_underruns, s_stream_frames;
+#define AUDIO_STREAM_PREFILL 1600U          /* 200 ms at 8 kHz */
+
+/* ---- task-side state ---- */
+static gptimer_handle_t s_timer;
+static bool s_active;
+static gpio_num_t s_gpio = GPIO_NUM_NC;
+static pager_audio_cfg_t s_cfg;
+static uint32_t s_rate = 8000U;
+static int64_t s_started_us;
+static char s_status[32] = "OFF";
+
+typedef struct { uint16_t hz; uint16_t ms; } note_t;
+static note_t *s_notes;                   /* heap, only while active */
+#define AUDIO_SCRATCH_SIZE 2048U
+static uint8_t *s_scratch;                /* rtttl text / ADPCM block */
+static unsigned s_note_count, s_note_idx;
+static int64_t s_note_end_us, s_gap_at_us;
+
+static FILE *s_file;
+static uint8_t s_file_bits = 8, s_file_channels = 1;
+static bool s_file_adpcm;
+static uint16_t s_file_block = 256;
+static uint32_t s_file_left;      /* data bytes still to read */
+static int32_t s_pre_prev;        /* pre-emphasis state */
+
+/* Saved CC1101 registers, restored on stop. */
+static const uint8_t k_saved_regs[] = { 0x02, 0x08, 0x0D, 0x0E, 0x0F, 0x10, 0x11, 0x12, 0x15, 0x22 };
+static uint8_t s_saved[sizeof(k_saved_regs)];
+
+static bool buffers_alloc(void)
+{
+    if (!s_ring) s_ring = malloc(AUDIO_RING_SIZE);
+    if (!s_notes) s_notes = malloc(sizeof(note_t) * AUDIO_MAX_NOTES);
+    if (!s_scratch) s_scratch = malloc(AUDIO_SCRATCH_SIZE);
+    s_rx_ring = (uint8_t *)s_ring;
+    return s_ring && s_notes && s_scratch;
+}
+
+static void buffers_free(void)
+{
+    free(s_ring); free(s_notes); free(s_scratch);
+    s_ring = NULL; s_notes = NULL; s_scratch = NULL; s_rx_ring = NULL;
+}
+
+static inline uint32_t phase_step(uint32_t centi_hz)
+{
+    /* step = f * 2^32 / rate, f given in 0.01 Hz */
+    return (uint32_t)(((uint64_t)centi_hz << 32) / ((uint64_t)s_rate * 100U));
+}
+
+static bool IRAM_ATTR on_sample(gptimer_handle_t timer, const gptimer_alarm_event_data_t *edata, void *ctx)
+{
+    (void)timer; (void)edata; (void)ctx;
+    int32_t v = 0;
+    audio_src_t src = s_src;
+    if (src == SRC_RX) {
+        s_rx_acc = (s_rx_acc << 1) | (uint32_t)gpio_get_level(s_isr_gpio);
+        if (++s_rx_bits == 8U) {
+            s_rx_bits = 0;
+            if (s_rx_wr - s_rx_rd < AUDIO_RX_RING_SIZE)
+                s_rx_ring[s_rx_wr++ % AUDIO_RX_RING_SIZE] = (uint8_t)s_rx_acc;
+        }
+        return false;
+    }
+    if (src == SRC_STREAM) {
+        uint32_t fill = s_wr - s_rd;
+        if (s_buffering && fill >= AUDIO_STREAM_PREFILL)
+            s_buffering = false;
+        if (!s_buffering) {
+            if (fill) {
+                v = s_ring[s_rd & AUDIO_RING_MASK];
+                s_rd++;
+            } else {
+                s_buffering = true;          /* underrun: re-buffer */
+                s_underruns++;
+            }
+        }
+    } else if ((src == SRC_TONE || src == SRC_MELODY) && s_step) {
+        s_phase += s_step;
+        v = (s_sine[s_phase >> 26] * AUDIO_TONE_AMP) / 127;
+    } else if (src == SRC_PCM && s_rd != s_wr) {
+        v = s_ring[s_rd & AUDIO_RING_MASK];
+        s_rd++;
+    }
+    if (s_ctcss_step) {
+        s_ctcss_phase += s_ctcss_step;
+        v = (v * 85) / 100 + (s_sine[s_ctcss_phase >> 26] * 15) / 100;
+    }
+    if (v > 127) v = 127;
+    if (v < -128) v = -128;
+    sdm_channel_set_pulse_density(s_sdm, (int8_t)v);
+    return false;
+}
+
+static void set_rate(uint32_t rate)
+{
+    if (rate < 4000U) rate = 4000U;
+    if (rate > 16000U) rate = 16000U;
+    s_rate = rate;
+    gptimer_alarm_config_t alarm = {
+        .alarm_count = 1000000U / rate,
+        .reload_count = 0,
+        .flags.auto_reload_on_alarm = true,
+    };
+    gptimer_set_alarm_action(s_timer, &alarm);
+    s_ctcss_step = s_cfg.ctcss_dhz ? phase_step(s_cfg.ctcss_dhz * 10U) : 0U;
+}
+
+static void close_file(void)
+{
+    if (s_file) {
+        fclose(s_file);
+        s_file = NULL;
+    }
+    s_file_left = 0;
+}
+
+void pager_audio_silence(void)
+{
+    s_src = SRC_SILENT;
+    s_step = 0;
+    close_file();
+    s_note_count = s_note_idx = 0;
+    s_rd = s_wr;
+    if (s_active)
+        strlcpy(s_status, "CARRIER", sizeof(s_status));
+}
+
+esp_err_t pager_audio_start(gpio_num_t data_gpio, const pager_audio_cfg_t *cfg)
+{
+    if (!cfg || !cfg->freq_hz)
+        return ESP_ERR_INVALID_ARG;
+    if (s_active)
+        pager_audio_stop();
+
+    for (unsigned i = 0; i < 64U; i++)
+        s_sine[i] = (int8_t)lrintf(127.0f * sinf((float)i * 2.0f * (float)M_PI / 64.0f));
+
+    if (!buffers_alloc()) {
+        buffers_free();
+        return ESP_ERR_NO_MEM;
+    }
+    s_cfg = *cfg;
+    if (s_cfg.power >= PAGER_AUDIO_PWR_COUNT) s_cfg.power = PAGER_AUDIO_PWR_LOW;
+    if (!s_cfg.deviation_hz) s_cfg.deviation_hz = AUDIO_DEFAULT_DEV_HZ;
+    if (!s_cfg.max_s || s_cfg.max_s > AUDIO_MAX_S) s_cfg.max_s = AUDIO_MAX_S;
+    s_gpio = data_gpio;
+
+    for (size_t i = 0; i < sizeof(k_saved_regs); i++)
+        s_saved[i] = pager_cc1101_read_reg(k_saved_regs[i]);
+
+    /* Radio: async serial 2-FSK, fast data-rate so GDO0 is oversampled. */
+    cc_strobe(CC1101_STROBE_SIDLE);
+    cc1101_set_frequency(s_cfg.freq_hz);
+    cc_write(0x08, 0x32);                     /* PKTCTRL0: async serial, infinite */
+    cc1101_configure_modem(CC1101_MOD_2FSK, AUDIO_DRATE_BAUD, 812000U, s_cfg.deviation_hz);
+    cc_write(0x22, 0x10);                     /* FREND0: FSK uses PATABLE[0] */
+    uint8_t pa[8] = { k_pa_values[s_cfg.power] };
+    pager_cc1101_set_patable(pa);
+    cc_write(0x02, 0x2E);                     /* GDO0 high-Z: the ESP drives it */
+
+    /* PDM output on GDO0 (must come after any gpio_set_direction call,
+     * which would re-route the pin back to plain GPIO output). */
+    sdm_config_t sc = {
+        .gpio_num = data_gpio,
+        .clk_src = SDM_CLK_SRC_DEFAULT,
+        .sample_rate_hz = AUDIO_SDM_RATE_HZ,
+    };
+    esp_err_t err = sdm_new_channel(&sc, &s_sdm);
+    if (err == ESP_OK) err = sdm_channel_enable(s_sdm);
+    if (err == ESP_OK) sdm_channel_set_pulse_density(s_sdm, 0);
+
+    gptimer_config_t tc = {
+        .clk_src = GPTIMER_CLK_SRC_DEFAULT,
+        .direction = GPTIMER_COUNT_UP,
+        .resolution_hz = 1000000U,
+    };
+    if (err == ESP_OK) err = gptimer_new_timer(&tc, &s_timer);
+    if (err == ESP_OK) {
+        gptimer_event_callbacks_t cbs = { .on_alarm = on_sample };
+        err = gptimer_register_event_callbacks(s_timer, &cbs, NULL);
+    }
+    if (err == ESP_OK) err = gptimer_enable(s_timer);
+    if (err != ESP_OK) {
+        ESP_LOGE(TAG, "start failed: %s", esp_err_to_name(err));
+        s_active = true;                      /* let stop() unwind what exists */
+        pager_audio_stop();
+        return err;
+    }
+
+    s_src = SRC_SILENT;
+    s_step = 0;
+    s_wr = s_rd = 0;
+    set_rate(8000U);
+    gptimer_start(s_timer);
+
+    cc_strobe(CC1101_STROBE_SCAL);
+    vTaskDelay(pdMS_TO_TICKS(2));
+    cc_strobe(CC1101_STROBE_STX);
+    int64_t deadline = esp_timer_get_time() + 5000;
+    while ((cc_read_status(CC1101_REG_MARCSTATE) & 0x1FU) != 0x13U &&
+           esp_timer_get_time() < deadline) {
+    }
+
+    s_active = true;
+    s_started_us = esp_timer_get_time();
+    strlcpy(s_status, "CARRIER", sizeof(s_status));
+    ESP_LOGI(TAG, "NFM TX %lu Hz dev %lu Hz pwr %s", (unsigned long)s_cfg.freq_hz,
+             (unsigned long)s_cfg.deviation_hz, k_pa_names[s_cfg.power]);
+    return ESP_OK;
+}
+
+void pager_audio_stop(void)
+{
+    if (!s_active)
+        return;
+    s_active = false;
+    s_src = SRC_SILENT;
+    s_step = 0;
+    s_ctcss_step = 0;
+    close_file();
+    s_note_count = s_note_idx = 0;
+
+    cc_strobe(CC1101_STROBE_SIDLE);
+    if (s_timer) {
+        gptimer_stop(s_timer);
+        gptimer_disable(s_timer);
+        gptimer_del_timer(s_timer);
+        s_timer = NULL;
+    }
+    if (s_sdm) {
+        sdm_channel_disable(s_sdm);
+        sdm_del_channel(s_sdm);
+        s_sdm = NULL;
+    }
+    if (s_gpio != GPIO_NUM_NC)
+        gpio_set_direction(s_gpio, GPIO_MODE_INPUT);
+
+    for (size_t i = 0; i < sizeof(k_saved_regs); i++)
+        cc_write(k_saved_regs[i], s_saved[i]);
+    /* A BLE audio write may still be inside stream_push on the host task
+     * (it checked s_active just before we cleared it); let it finish. */
+    vTaskDelay(pdMS_TO_TICKS(5));
+    buffers_free();
+    strlcpy(s_status, "OFF", sizeof(s_status));
+}
+
+bool pager_audio_active(void) { return s_active; }
+
+void pager_audio_tone(uint32_t hz)
+{
+    if (!s_active) return;
+    pager_audio_silence();
+    if (!hz) return;
+    if (hz > 4000U) hz = 4000U;
+    s_step = phase_step(hz * 100U);
+    s_src = SRC_TONE;
+    snprintf(s_status, sizeof(s_status), "TONE %lu HZ", (unsigned long)hz);
+}
+
+esp_err_t pager_audio_rx_start(gpio_num_t data_gpio, uint32_t freq_hz, uint32_t deviation_hz)
+{
+    if (!freq_hz) return ESP_ERR_INVALID_ARG;
+    if (s_active) pager_audio_stop();
+    if (!buffers_alloc()) {
+        buffers_free();
+        return ESP_ERR_NO_MEM;
+    }
+    s_gpio = data_gpio;
+    s_isr_gpio = data_gpio;
+    for (size_t i = 0; i < sizeof(k_saved_regs); i++)
+        s_saved[i] = pager_cc1101_read_reg(k_saved_regs[i]);
+
+    cc_strobe(CC1101_STROBE_SIDLE);
+    cc1101_set_frequency(freq_hz);
+    cc_write(0x08, 0x32);                     /* async serial */
+    /* Narrowest RX filter (58 kHz), fast data rate so the slicer output
+     * isn't smoothed below audio frequencies. */
+    cc1101_configure_modem(CC1101_MOD_2FSK, 100000U, 58000U,
+                           deviation_hz ? deviation_hz : AUDIO_DEFAULT_DEV_HZ);
+    cc_write(0x02, 0x0D);                     /* GDO0: async data out */
+    gpio_set_direction(data_gpio, GPIO_MODE_INPUT);
+
+    gptimer_config_t tc = {
+        .clk_src = GPTIMER_CLK_SRC_DEFAULT,
+        .direction = GPTIMER_COUNT_UP,
+        .resolution_hz = 1000000U,
+    };
+    esp_err_t err = gptimer_new_timer(&tc, &s_timer);
+    if (err == ESP_OK) {
+        gptimer_event_callbacks_t cbs = { .on_alarm = on_sample };
+        err = gptimer_register_event_callbacks(s_timer, &cbs, NULL);
+    }
+    if (err == ESP_OK) err = gptimer_enable(s_timer);
+    s_active = true;
+    s_cfg.max_s = AUDIO_MAX_S;
+    if (err != ESP_OK) {
+        pager_audio_stop();
+        return err;
+    }
+    s_rx_wr = s_rx_rd = s_rx_acc = s_rx_bits = 0;
+    s_ctcss_step = 0;
+    s_src = SRC_RX;
+    set_rate(PAGER_AUDIO_RX_RATE);
+    s_ctcss_step = 0;
+    gptimer_start(s_timer);
+    cc_strobe(CC1101_STROBE_SFRX);
+    cc_strobe(CC1101_STROBE_SRX);
+    s_started_us = esp_timer_get_time();
+    strlcpy(s_status, "RX", sizeof(s_status));
+    return ESP_OK;
+}
+
+bool pager_audio_rx_active(void) { return s_active && s_src == SRC_RX; }
+
+/* ------------------------------- RTTTL ----------------------------------- */
+
+/* Note frequencies, octave 4, in 0.01 Hz: c c# d d# e f f# g g# a a# b */
+static const uint32_t k_oct4_chz[12] = {
+    26163, 27718, 29366, 31113, 32963, 34923, 36999, 39200, 41530, 44000, 46616, 49388
+};
+
+static unsigned parse_uint(const char **p)
+{
+    unsigned v = 0;
+    while (isdigit((unsigned char)**p)) v = v * 10U + (unsigned)(*(*p)++ - '0');
+    return v;
+}
+
+/* RTTTL: "name:d=4,o=5,b=120:8e6,8d#6,4p,..." -> s_notes. hz==0 is a rest. */
+static bool rtttl_parse(const char *src)
+{
+    const char *p = strchr(src, ':');
+    if (!p) return false;
+    p++;
+    unsigned def_d = 4, def_o = 6, bpm = 63;
+    while (*p && *p != ':') {
+        while (*p == ' ' || *p == ',') p++;
+        char key = (char)tolower((unsigned char)*p);
+        if (key && p[1] == '=') {
+            p += 2;
+            unsigned v = parse_uint(&p);
+            if (key == 'd' && v) def_d = v;
+            else if (key == 'o' && v) def_o = v;
+            else if (key == 'b' && v) bpm = v;
+        } else if (*p) {
+            p++;
+        }
+    }
+    if (*p != ':') return false;
+    p++;
+    uint32_t whole_ms = (60000U * 4U) / bpm;
+
+    s_note_count = 0;
+    while (*p && s_note_count < AUDIO_MAX_NOTES) {
+        while (*p == ' ' || *p == ',' || *p == '\n' || *p == '\r') p++;
+        if (!*p) break;
+        unsigned d = parse_uint(&p);
+        if (!d) d = def_d;
+        char n = (char)tolower((unsigned char)*p);
+        int semi;
+        switch (n) {
+        case 'c': semi = 0; break;  case 'd': semi = 2; break;
+        case 'e': semi = 4; break;  case 'f': semi = 5; break;
+        case 'g': semi = 7; break;  case 'a': semi = 9; break;
+        case 'b': case 'h': semi = 11; break;
+        case 'p': semi = -1; break;
+        default: p++; continue;     /* skip junk */
+        }
+        p++;
+        if (*p == '#') { semi++; p++; }
+        bool dotted = false;
+        if (*p == '.') { dotted = true; p++; }
+        unsigned o = isdigit((unsigned char)*p) ? parse_uint(&p) : def_o;
+        if (*p == '.') { dotted = true; p++; }
+        uint32_t ms = whole_ms / d;
+        if (dotted) ms += ms / 2U;
+        uint32_t chz = 0;
+        if (semi >= 0) {
+            if (semi == 12) { semi = 0; o++; }
+            chz = k_oct4_chz[semi];
+            for (unsigned k = 4; k < o && k < 9; k++) chz *= 2U;
+            for (unsigned k = o; k < 4; k++) chz /= 2U;
+        }
+        s_notes[s_note_count].hz = (uint16_t)((chz + 50U) / 100U);
+        s_notes[s_note_count].ms = (uint16_t)(ms > 65535U ? 65535U : ms);
+        s_note_count++;
+        while (*p && *p != ',') p++;
+    }
+    return s_note_count > 0;
+}
+
+static void melody_begin_note(int64_t now)
+{
+    const note_t *n = &s_notes[s_note_idx];
+    s_step = n->hz ? phase_step((uint32_t)n->hz * 100U) : 0U;
+    s_note_end_us = now + (int64_t)n->ms * 1000;
+    s_gap_at_us = s_note_end_us - (int64_t)n->ms * 100;   /* 10% articulation gap */
+    snprintf(s_status, sizeof(s_status), "MELODY %u/%u", s_note_idx + 1U, s_note_count);
+}
+
+bool pager_audio_play_rtttl(const char *rtttl)
+{
+    if (!s_active || !rtttl) return false;
+    pager_audio_silence();
+    if (!rtttl_parse(rtttl)) return false;
+    set_rate(8000U);
+    s_note_idx = 0;
+    melody_begin_note(esp_timer_get_time());
+    s_src = SRC_MELODY;
+    return true;
+}
+
+/* -------------------------------- PCM ------------------------------------ */
+
+static uint32_t rd_le(const uint8_t *b, unsigned n)
+{
+    uint32_t v = 0;
+    for (unsigned i = 0; i < n; i++) v |= (uint32_t)b[i] << (8U * i);
+    return v;
+}
+
+static bool wav_open(FILE *f, uint32_t *rate)
+{
+    uint8_t hdr[12];
+    if (fread(hdr, 1, 12, f) != 12 || memcmp(hdr, "RIFF", 4) || memcmp(hdr + 8, "WAVE", 4))
+        return false;
+    bool have_fmt = false;
+    for (;;) {
+        uint8_t ch[8];
+        if (fread(ch, 1, 8, f) != 8) return false;
+        uint32_t len = rd_le(ch + 4, 4);
+        if (!memcmp(ch, "fmt ", 4)) {
+            uint8_t fmt[16];
+            if (len < 16 || fread(fmt, 1, 16, f) != 16) return false;
+            uint32_t tag = rd_le(fmt, 2);
+            s_file_channels = (uint8_t)rd_le(fmt + 2, 2);
+            *rate = rd_le(fmt + 4, 4);
+            s_file_block = (uint16_t)rd_le(fmt + 12, 2);
+            s_file_bits = (uint8_t)rd_le(fmt + 14, 2);
+            if (tag == 0x11U) {                                /* IMA ADPCM, mono */
+                s_file_adpcm = true;
+                if (s_file_channels != 1 || s_file_block < 8U || s_file_block > 2048U)
+                    return false;
+            } else if (tag != 1U || (s_file_bits != 8 && s_file_bits != 16) ||
+                       !s_file_channels || s_file_channels > 2) {
+                return false;                                  /* PCM or IMA only */
+            }
+            fseek(f, (long)(len - 16U + (len & 1U)), SEEK_CUR);
+            have_fmt = true;
+        } else if (!memcmp(ch, "data", 4)) {
+            s_file_left = len;
+            return have_fmt;
+        } else {
+            fseek(f, (long)(len + (len & 1U)), SEEK_CUR);
+        }
+    }
+}
+
+static bool ends_with(const char *s, const char *suf)
+{
+    size_t a = strlen(s), b = strlen(suf);
+    return a >= b && !strcasecmp(s + a - b, suf);
+}
+
+bool pager_audio_play_file(const char *path)
+{
+    if (!s_active || !path) return false;
+    pager_audio_silence();
+
+    if (ends_with(path, ".rtttl") || ends_with(path, ".rtx") || ends_with(path, ".txt")) {
+        FILE *f = fopen(path, "r");
+        if (!f) return false;
+        char *buf = (char *)s_scratch;
+        size_t got = fread(buf, 1, AUDIO_SCRATCH_SIZE - 1U, f);
+        fclose(f);
+        buf[got] = '\0';
+        return pager_audio_play_rtttl(buf);
+    }
+
+    FILE *f = fopen(path, "rb");
+    if (!f) return false;
+    uint32_t rate = 8000U;
+    s_file_bits = 8; s_file_channels = 1; s_file_adpcm = false;
+    if (ends_with(path, ".wav")) {
+        if (!wav_open(f, &rate)) { fclose(f); return false; }
+    } else {                                   /* raw unsigned 8-bit mono 8 kHz */
+        fseek(f, 0, SEEK_END);
+        s_file_left = (uint32_t)ftell(f);
+        fseek(f, 0, SEEK_SET);
+    }
+    s_file = f;
+    s_pre_prev = 0;
+    s_wr = s_rd = 0;
+    set_rate(rate);
+    s_src = SRC_PCM;
+    const char *base = strrchr(path, '/');
+    snprintf(s_status, sizeof(s_status), "PCM %.20s", base ? base + 1 : path);
+    return true;
+}
+
+/* ------------------------------ IMA ADPCM -------------------------------- */
+static const int16_t k_ima_step[89] = {
+    7, 8, 9, 10, 11, 12, 13, 14, 16, 17, 19, 21, 23, 25, 28, 31, 34, 37, 41, 45,
+    50, 55, 60, 66, 73, 80, 88, 97, 107, 118, 130, 143, 157, 173, 190, 209, 230,
+    253, 279, 307, 337, 371, 408, 449, 494, 544, 598, 658, 724, 796, 876, 963,
+    1060, 1166, 1282, 1411, 1552, 1707, 1878, 2066, 2272, 2499, 2749, 3024, 3327,
+    3660, 4026, 4428, 4871, 5358, 5894, 6484, 7132, 7845, 8630, 9493, 10442,
+    11487, 12635, 13899, 15289, 16818, 18500, 20350, 22385, 24623, 27086, 29794,
+    32767
+};
+static const int8_t k_ima_index[16] = { -1, -1, -1, -1, 2, 4, 6, 8, -1, -1, -1, -1, 2, 4, 6, 8 };
+
+typedef struct { int32_t pred; int32_t idx; } ima_state_t;
+
+static int32_t ima_decode(ima_state_t *st, unsigned nib)
+{
+    int32_t step = k_ima_step[st->idx];
+    int32_t diff = step >> 3;
+    if (nib & 1) diff += step >> 2;
+    if (nib & 2) diff += step >> 1;
+    if (nib & 4) diff += step;
+    st->pred += (nib & 8) ? -diff : diff;
+    if (st->pred > 32767) st->pred = 32767;
+    if (st->pred < -32768) st->pred = -32768;
+    st->idx += k_ima_index[nib & 15];
+    if (st->idx < 0) st->idx = 0;
+    if (st->idx > 88) st->idx = 88;
+    return st->pred;
+}
+
+/* 16-bit sample in -> pre-emphasised int8 into the ring. Single producer
+ * at a time (file refill on the main task, or the BLE host task). */
+static inline void ring_push16(int32_t x)
+{
+    int32_t y = x - (s_pre_prev * 6) / 10;   /* pre-emphasis, ~0.6 */
+    s_pre_prev = x;
+    y = (y * 6) / 10 / 256;                  /* headroom, back to 8-bit */
+    if (y > 127) y = 127;
+    if (y < -128) y = -128;
+    s_ring[s_wr & AUDIO_RING_MASK] = (int8_t)y;
+    s_wr++;
+}
+
+/* One self-contained IMA block: int16 LE first sample, uint8 step index,
+ * uint8 reserved, then nibbles low-first. Same layout as one mono block of
+ * an IMA-ADPCM .wav and as one BLE stream frame. */
+static void ima_block(const uint8_t *b, size_t len)
+{
+    if (len < 4U) return;
+    ima_state_t st = { (int16_t)(b[0] | (b[1] << 8)), b[2] > 88 ? 88 : b[2] };
+    if (AUDIO_RING_SIZE - (s_wr - s_rd) < 1U + (len - 4U) * 2U) {
+        s_underruns++;                       /* overrun: drop the frame */
+        return;
+    }
+    ring_push16(st.pred);
+    for (size_t i = 4; i < len; i++) {
+        ring_push16(ima_decode(&st, b[i] & 0x0FU));
+        ring_push16(ima_decode(&st, b[i] >> 4));
+    }
+}
+
+void pager_audio_stream_begin(void)
+{
+    if (!s_active) return;
+    pager_audio_silence();
+    s_pre_prev = 0;
+    s_underruns = s_stream_frames = 0;
+    set_rate(8000U);
+    s_buffering = true;
+    s_src = SRC_STREAM;
+    strlcpy(s_status, "STREAM BUFFERING", sizeof(s_status));
+}
+
+void pager_audio_stream_push(const uint8_t *frame, size_t len)
+{
+    if (!s_active || s_src != SRC_STREAM) return;
+    ima_block(frame, len);
+    s_stream_frames++;
+}
+
+/* Read up to n frames, convert to int8 with mild pre-emphasis (NFM radios
+ * de-emphasise, so un-emphasised audio sounds muffled), push to the ring. */
+static void pcm_refill(void)
+{
+    uint32_t space = AUDIO_RING_SIZE - (s_wr - s_rd);
+    if (!s_file || !s_file_left)
+        return;
+    if (s_file_adpcm) {
+        uint8_t *blk = s_scratch;
+        while (s_file_left && AUDIO_RING_SIZE - (s_wr - s_rd) >= (uint32_t)(s_file_block - 4U) * 2U + 1U) {
+            uint32_t want = s_file_left < s_file_block ? s_file_left : s_file_block;
+            size_t got = fread(blk, 1, want, s_file);
+            s_file_left = got < want ? 0 : s_file_left - (uint32_t)got;
+            ima_block(blk, got);
+        }
+        return;
+    }
+    if (space < 256U)
+        return;
+    uint8_t raw[512];
+    unsigned frame = (unsigned)(s_file_bits / 8U) * s_file_channels;
+    uint32_t frames = space;
+    if (frames > sizeof(raw) / frame) frames = sizeof(raw) / frame;
+    uint32_t want = frames * frame;
+    if (want > s_file_left) want = s_file_left;
+    size_t got = fread(raw, 1, want, s_file);
+    s_file_left = got < want ? 0 : s_file_left - (uint32_t)got;
+    for (size_t i = 0; i + frame <= got; i += frame)
+        ring_push16(s_file_bits == 8 ? ((int32_t)raw[i] - 128) * 256
+                                     : (int16_t)(raw[i] | (raw[i + 1] << 8)));
+}
+
+bool pager_audio_service(void)
+{
+    if (!s_active) return false;
+    int64_t now = esp_timer_get_time();
+    if (s_src != SRC_RX && now - s_started_us > (int64_t)s_cfg.max_s * 1000000) {  /* TX-only cap */
+        ESP_LOGW(TAG, "max %lus reached, stopping", (unsigned long)s_cfg.max_s);
+        pager_audio_stop();
+        strlcpy(s_status, "TIME LIMIT", sizeof(s_status));
+        return false;
+    }
+    if (s_src == SRC_MELODY) {
+        if (now >= s_note_end_us) {
+            if (++s_note_idx >= s_note_count) {
+                pager_audio_stop();              /* unkey once the tune ends */
+                strlcpy(s_status, "MELODY DONE", sizeof(s_status));
+                return false;
+            } else {
+                melody_begin_note(now);
+            }
+        } else if (now >= s_gap_at_us) {
+            s_step = 0;
+        }
+    } else if (s_src == SRC_STREAM) {
+        snprintf(s_status, sizeof(s_status), s_buffering ? "STREAM BUF %lu" : "STREAM %lu UR%lu",
+                 (unsigned long)s_stream_frames, (unsigned long)s_underruns);
+    } else if (s_src == SRC_RX) {
+        uint16_t mtu = pager_ble_mtu();
+        size_t chunk = mtu > 23U ? (size_t)(mtu - 3U) : 20U;
+        if (chunk > 160U) chunk = 160U;      /* 80 ms per frame at 16 kHz */
+        while (s_rx_wr - s_rx_rd >= chunk) {
+            uint8_t out[160];
+            for (size_t i = 0; i < chunk; i++)
+                out[i] = s_rx_ring[(s_rx_rd + i) % AUDIO_RX_RING_SIZE];
+            s_rx_rd += (uint32_t)chunk;
+            pager_ble_send_audio(out, chunk);
+        }
+        snprintf(s_status, sizeof(s_status), "RX %d DBM", pager_cc1101_rssi_dbm());
+    } else if (s_src == SRC_PCM) {
+        pcm_refill();
+        if (!s_file_left && s_rd == s_wr) {
+            pager_audio_stop();
+            strlcpy(s_status, "FILE DONE", sizeof(s_status));
+            return false;
+        }
+    }
+    return true;
+}
+
+const char *pager_audio_status(void) { return s_status; }
+
+const char *pager_audio_power_name(pager_audio_power_t p)
+{
+    return p < PAGER_AUDIO_PWR_COUNT ? k_pa_names[p] : "?";
+}
+
+/* ------------------------- built-in melodies ------------------------------ */
+/* All public-domain compositions, transcribed here as RTTTL. */
+static const char *const k_tunes[][2] = {
+    { "SCALE",    "Scale:d=8,o=5,b=140:c,d,e,f,g,a,b,c6,4p,c6,b,a,g,f,e,d,4c" },
+    { "ODE JOY",  "OdeToJoy:d=4,o=5,b=120:e,e,f,g,g,f,e,d,c,c,d,e,e.,8d,2d,"
+                  "e,e,f,g,g,f,e,d,c,c,d,e,d.,8c,2c" },
+    { "TWINKLE",  "Twinkle:d=4,o=5,b=120:c,c,g,g,a,a,2g,f,f,e,e,d,d,2c,"
+                  "g,g,f,f,e,e,2d,g,g,f,f,e,e,2d,c,c,g,g,a,a,2g,f,f,e,e,d,d,2c" },
+    { "FUR ELISE","FurElise:d=8,o=5,b=125:e6,d#6,e6,d#6,e6,b,d6,c6,4a,p,c,e,a,4b,p,"
+                  "e,g#,b,4c6,p,e,e6,d#6,e6,d#6,e6,b,d6,c6,4a,p,c,e,a,4b,p,e,c6,b,2a" },
+    { "GREENSLV", "Greensleeves:d=8,o=5,b=140:4a,c6,4d6,e.6,16f6,e6,4d6,b,g.,16a,b,"
+                  "4c6,a,4a,g#,a,4b,g#,4e,4a,c6,4d6,e.6,16f6,e6,4d6,b,g.,16a,b,"
+                  "c6,b,a,g#,f#,g#,2a" },
+    { "CANCAN",   "CanCan:d=8,o=5,b=180:4c,4d,f,e,d,f,4f,4f,g,c6,b,a,g,4g,4g,a,4f,"
+                  "4e,d,4c,4c,4d,f,e,d,f,4f,4f,g,c6,b,a,g,4g,4g,a,f,c6,4e,4d,2c" },
+};
+
+unsigned pager_audio_tune_count(void) { return sizeof(k_tunes) / sizeof(k_tunes[0]); }
+const char *pager_audio_tune_name(unsigned idx) { return idx < pager_audio_tune_count() ? k_tunes[idx][0] : ""; }
+const char *pager_audio_tune(unsigned idx) { return idx < pager_audio_tune_count() ? k_tunes[idx][1] : NULL; }
+
+#endif /* AUDIO_ENABLE */
